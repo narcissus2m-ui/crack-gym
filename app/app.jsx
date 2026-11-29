@@ -413,7 +413,7 @@ function errMsg(e) {
   if (/noshow_future/.test(s)) return "노쇼는 수업 시작 시간이 지난 뒤에 체크할 수 있어요.";
   if (/past_cancel/.test(s)) return "이미 지난 일정은 취소할 수 없어요. 지우려면 삭제를 누르세요.";
   if (/already_done/.test(s)) return "이미 제출한 과제예요.";
-  if (/need_time/.test(s)) return "시각을 정해 주세요.";
+  if (/need_time/.test(s)) return "시간을 정해 주세요.";
   if (/member_only/.test(s)) return "회원 계정만 할 수 있어요.";
   if (/member_limit/.test(s)) return "구독 등급의 회원 수 한도를 넘었어요. 사람 아이콘 › 내 구독에서 등급을 올려 주세요.";
   if (/not_linked/.test(s)) return "연결된 회원·강사만 할 수 있어요.";
@@ -435,7 +435,7 @@ const ROLE_NAME = { trainer: "강사", member: "회원" };
 const BUCKET = "session-media";
 const memberRow = (m) => { const data = { ...m }; delete data.id; delete data.name; SERVER_ONLY.forEach((k) => delete data[k]); return { id: m.id, name: m.name || "", data }; };
 const fromMemberRow = (r, me, links) => ({ ...(r.data || {}), id: r.id, name: r.name, inviteCode: r.invite_code, linked: !!r.user_id, userId: r.user_id || null, trainerId: r.trainer_id, trainerIds: links.filter((l) => l.member_id === r.id).map((l) => l.trainer_id), mine: r.user_id === me });
-// 기록마다 쓴 사람·쓴 시각 (서버가 정하고 앱은 보여 주기만)
+// 기록마다 쓴 사람·쓴 시간 (서버가 정하고 앱은 보여 주기만)
 const recMeta = (r) => ({ by: r.created_by || null, createdAt: r.created_at || null });
 const numOrNull = (v) => (v == null || v === "" || isNaN(+v) ? null : +v);
 const measRow = (x) => ({ id: x.id, member_id: x.memberId, date: x.date, height_cm: numOrNull(x.heightCm), weight_kg: numOrNull(x.weightKg), smm_kg: numOrNull(x.smmKg), body_fat_pct: numOrNull(x.bodyFatPct) });
@@ -1319,7 +1319,7 @@ function CalendarView({ d, onAdd }) {
             );
           })}
         </div>
-        <p className="small muted legend"><span className="cmark pt" /> 강사와 수업 <span className="cmark" /> 개인 운동 · 숫자는 그날 운동 횟수, 아래는 시작 시각</p>
+        <p className="small muted legend"><span className="cmark pt" /> 강사와 수업 <span className="cmark" /> 개인 운동 · 숫자는 그날 운동 횟수, 아래는 시작 시간</p>
       </Card>
       <Card title={`${+sel.slice(5, 7)}월 ${+sel.slice(8)}일 ${WD[new Date(sel + "T00:00").getDay()]}요일`} right={<button className="btn small" onClick={() => onAdd(sel)}>이 날 기록하기</button>}>
         {list.map((s) => <SessionDetail key={s.id} s={s} d={d} />)}
@@ -1501,7 +1501,7 @@ function LogView({ d, preset, clearPreset, editId, clearEdit }) {
   const [draft, setDraft] = useState(() => blank(preset));
   useEffect(() => {
     if (!preset) return;
-    // 일정에서 넘어오면 날짜·시각·미리 정한 운동·강사·메모를 그대로 채움
+    // 일정에서 넘어오면 날짜·시간·미리 정한 운동·강사·메모를 그대로 채움
     if (typeof preset === "object") setDraft({ ...blank(preset.date), time: preset.time || blank().time, entries: (preset.entries || []).map((e) => ({ ...JSON.parse(JSON.stringify(e)), id: uid(), media: [] })), trainerIds: preset.trainerIds || defT, note: preset.note || "", scheduleId: preset.scheduleId || null });
     else setDraft((x) => ({ ...x, date: preset }));
     clearPreset();
@@ -1571,7 +1571,7 @@ function LogView({ d, preset, clearPreset, editId, clearEdit }) {
       <Card title={editing ? `기록 수정 · ${orig.date.slice(5).replace("-", "/")}` : "새 운동 기록"} tone={editing ? "editing" : undefined} right={editing ? <button className="btn ghost small" id="s-cancel" onClick={cancelEdit}>수정 취소</button> : null}>
         <div className="form cols">
           <Field label="날짜"><input id="s-date" type="date" value={draft.date} onChange={(e) => setDraft({ ...draft, date: e.target.value })} /></Field>
-          <Field label="시작 시각" hint="캘린더와 회복 시간 계산에 사용"><input id="s-time" type="time" value={draft.time} onChange={(e) => setDraft({ ...draft, time: e.target.value })} /></Field>
+          <Field label="시작 시간" hint="캘린더와 회복 시간 계산에 사용"><input id="s-time" type="time" value={draft.time} onChange={(e) => setDraft({ ...draft, time: e.target.value })} /></Field>
         </div>
         {tCands.length > 0 && <div className="field"><span>수업한 강사</span>
           <div className="chips" id="s-trainers">{tCands.map((t) => <button key={t.id} type="button" className={"chip tog" + (draft.trainerIds.includes(t.id) ? " on" : "")} aria-pressed={draft.trainerIds.includes(t.id)} onClick={() => toggleT(t.id)}>{t.name}</button>)}</div>
@@ -1975,7 +1975,7 @@ Session     id, memberId, date, time, trainerIds[], note
         <li><b>영양</b> ← 성별·나이(회원) + 최신 인바디 + 최근 14일 운동 빈도(일지)</li>
         <li><b>심박 존</b> ← 나이·안정시 심박(회원). 일지의 유산소 평균 심박을 이 존으로 자동 분류</li>
         <li><b>1RM 계산기</b> ← 일지의 종목별 최고 세트(반복+RIR)</li>
-        <li><b>회복</b> ← 일지의 마지막 부위별 세트 수·RIR·시각 (직접 입력한 운동은 고른 부위로)</li>
+        <li><b>회복</b> ← 일지의 마지막 부위별 세트 수·RIR·시간 (직접 입력한 운동은 고른 부위로)</li>
         <li><b>캘린더 · 운동 복기</b> ← 같은 운동 세션을 날짜별·종목별로 다시 보여줌 (따로 저장하지 않음)</li>
         <li><b>목적</b>은 회원 정보 한 곳에 저장. 영양 탭과 심박 템플릿이 같은 값을 읽고 수정합니다</li>
       </ul>
@@ -2205,7 +2205,7 @@ function QuickAdd({ date, time, onClose, onMore }) {
   };
   return (
     <Modal title={`${mdText(date)} ${wdOf(date)} · 일정 잡기`} onClose={onClose} id="quick-add">
-      <div className="field"><span>시작 시각</span><Seg value={t} options={[t.slice(0, 3) + "00", t.slice(0, 3) + "30"].map((x) => [x, x])} onChange={setT} small /></div>
+      <div className="field"><span>시작 시간</span><Seg value={t} options={[t.slice(0, 3) + "00", t.slice(0, 3) + "30"].map((x) => [x, x])} onChange={setT} small /></div>
       <div className="field"><span>유형</span><Seg value={kind} options={[["lesson", "수업"], ["bonus", "보강 (세션 안 씀)"]]} onChange={setKind} small /></div>
       <div className="field"><span>회원</span>
         {members.length > 6 && <input className="search" type="search" placeholder="이름 검색" value={q} onChange={(e) => setQ(e.target.value)} />}
@@ -2241,7 +2241,7 @@ function Modal({ title, onClose, children, id, wide }) {
   );
 }
 
-/* 일정 상세: 강사는 시각(10분 단위)·길이·유형·미리 할 운동·메모, 노쇼·취소·삭제. 회원은 보기와 취소 요청 */
+/* 일정 상세: 강사는 시간(10분 단위)·길이·유형·미리 할 운동·메모, 노쇼·취소·삭제. 회원은 보기와 취소 요청 */
 function ScheduleSheet({ id, draft, onClose }) {
   const { db, srv } = useStore();
   const isMem = srv.profile.role === "member";
@@ -2353,7 +2353,7 @@ function PlanEditor({ items, onChange }) {
   );
 }
 
-/* 요청 목록: 강사는 승인·거절(수업 일정 요청은 시각을 바꿔 승인 가능), 회원은 내 요청 상태와 거두기 */
+/* 요청 목록: 강사는 승인·거절(수업 일정 요청은 시간을 바꿔 승인 가능), 회원은 내 요청 상태와 거두기 */
 function RequestList({ list }) {
   const { db, srv } = useStore();
   const isMem = srv.profile.role === "member";
@@ -2374,7 +2374,7 @@ function RequestList({ list }) {
             {r.reason && <span className="small muted"> · “{r.reason}”</span>}</span>
           {isMem ? <button className="btn ghost small" disabled={busy} onClick={() => withdraw(r)}>거두기</button> : <span className="row wrap">
             {r.kind === "book" && (a ? <span className="row nowrap"><input type="date" value={a.date} onChange={(e) => setAlt({ ...alt, [r.id]: { ...a, date: e.target.value } })} /><select value={a.time} onChange={(e) => setAlt({ ...alt, [r.id]: { ...a, time: e.target.value } })}>{SLOTS10.map((x) => <option key={x}>{x}</option>)}</select></span>
-              : <button className="btn ghost small" onClick={() => setAlt({ ...alt, [r.id]: { date: dayOf(r.at), time: hm(r.at) } })}>시각 바꾸기</button>)}
+              : <button className="btn ghost small" onClick={() => setAlt({ ...alt, [r.id]: { date: dayOf(r.at), time: hm(r.at) } })}>시간 바꾸기</button>)}
             <button className="btn small" data-act="approve" disabled={busy} onClick={() => decide(r, true)}>승인</button>
             <button className="btn ghost small" data-act="reject" disabled={busy} onClick={() => decide(r, false)}>거절</button></span>}
         </li>); })}</ul>
@@ -2399,7 +2399,7 @@ function RequestBook({ date, time, trainerId, onClose }) {
         <div className="field"><span>강사</span><div className="chips" id="rb-trainers">{ts.map((x) => <button key={x.id} type="button" className={"chip tog" + (tid === x.id ? " on" : "")} aria-pressed={tid === x.id} data-t={x.name} onClick={() => setTid(x.id)}>{x.name}</button>)}</div></div>
         <div className="form cols">
           <Field label="날짜"><input id="rb-date" type="date" value={d} min={todayISO()} onChange={(e) => setD(e.target.value)} /></Field>
-          <Field label="시각 (30분 단위)"><select id="rb-time" value={t} onChange={(e) => setT(e.target.value)}>{SLOTS30.map((x) => <option key={x}>{x}</option>)}</select></Field>
+          <Field label="시간 (30분 단위)"><select id="rb-time" value={t} onChange={(e) => setT(e.target.value)}>{SLOTS30.map((x) => <option key={x}>{x}</option>)}</select></Field>
         </div>
         <Field label="메모 (선택)"><input id="rb-memo" value={memo} maxLength={100} onChange={(e) => setMemo(e.target.value)} placeholder="예: 하체 운동 원해요" /></Field>
         {tid && <PkgLine st={pairStats(db, tid, me.id)} />}
@@ -2886,7 +2886,7 @@ const ICONS = {
   master: "M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6zM9 12l2 2 4-4",
   bell: "M6 17V11a6 6 0 0 1 12 0v6l2 2H4zM10 21h4",
 };
-// 일정 시각(Date)이 문자열로 바뀌지 않게 복사
+// 일정 시간(Date)이 문자열로 바뀌지 않게 복사
 const deepCopy = (x) => (typeof structuredClone === "function" ? structuredClone(x) : JSON.parse(JSON.stringify(x), (k, v) => ((k === "at" || k === "doneAt") && typeof v === "string" ? new Date(v) : v)));
 function App() {
   const [cfg, setCfg] = useState(serverCfg);
