@@ -189,6 +189,7 @@ async function overflowCheck(p, tag) {
   for (const dd of ["01", "08", "11"]) { await T.click(`#bulk-cal [data-date="${ym}-${dd}"]`); await T.click(`#bulk-times [data-t="19:00"]`); }
   ok((await T.$$("#bulk-list li")).length === 3, "날짜 → 시간 반복으로 3개 담음");
   await shot(T, "t-bulk");
+  const before = await count(`schedules where member_id='${mid}' and starts_at >= '${ym}-01'`); // 월말에는 내일 일정도 다음 달이라 차이로 셈
   await T.click("#bulk-go"); await wait(900);
   if ((await count(`schedules where member_id='${mid}' and starts_at in ('${at(ym + "-01", "19:00")}', '${at(ym + "-08", "19:00")}', '${at(ym + "-11", "19:00")}')`)) !== 3) { await shot(T, "dbg-bulk"); console.log("toast:", await T.textContent(".toast").catch(() => "-"), await T.textContent("#bulk").catch(() => "-")); }
   ok((await count(`schedules where member_id='${mid}' and starts_at in ('${at(ym + "-01", "19:00")}', '${at(ym + "-08", "19:00")}', '${at(ym + "-11", "19:00")}')`)) === 3, "한꺼번에 등록 (3개)");

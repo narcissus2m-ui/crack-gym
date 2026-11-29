@@ -408,6 +408,10 @@ function errMsg(e) {
   if (/Signups not allowed/i.test(s)) return "지금은 새 가입이 막혀 있습니다. 잠시 뒤 다시 시도하세요.";
   if (/Password should be/i.test(s)) return "비밀번호는 6자 이상이어야 합니다.";
   if (/master_only/.test(s)) return "마스터만 할 수 있는 작업이에요.";
+  if (/not_billable/.test(s)) return "결제할 수 있는 강사 계정이 아니에요.";
+  if (/no_card/.test(s)) return "등록된 카드가 없어요. 카드를 먼저 등록해 주세요.";
+  if (/not_paid/.test(s)) return "결제된 구독이 없어요. 먼저 구독해 주세요.";
+  if (/use_upgrade|not_upgrade/.test(s)) return "높은 등급으로는 바로 올리기를 눌러 주세요.";
   if (/Database error saving new user/i.test(s)) return "가입 정보를 저장하지 못했어요. 잠시 뒤 다시 시도하세요.";
   if (/not_allowed/.test(s)) return "이 작업을 할 권한이 없어요.";
   if (/noshow_future/.test(s)) return "노쇼는 수업 시작 시간이 지난 뒤에 체크할 수 있어요.";
@@ -488,6 +492,8 @@ async function loadServer(sb, user) {
   const p0 = profs.find((p) => p.id === user.id) || { id: user.id, display_name: meta.display_name || "", role: meta.role === "trainer" ? "trainer" : "member" };
   const master = !!p0.is_master;
   const profile = { ...p0, role: p0.role === "trainer" || master ? "trainer" : "member" };
+  // 강사 자동 결제 상태 (표가 아직 없는 서버면 그냥 없음)
+  if (profile.role === "trainer" && !master) { try { const r = await sb.from("subscriptions").select("*").eq("trainer_id", user.id); profile.billing = (!r.error && r.data && r.data[0]) || null; } catch (e) { profile.billing = null; } }
   const people = Object.fromEntries(profs.map((p) => [p.id, { name: tNameOf(p), realName: p.display_name || "", role: p.role === "trainer" || p.is_master ? "trainer" : "member", master: !!p.is_master, plan: p.plan || null, tprofile: p.tprofile || {}, subUntil: p.sub_until || null }]));
   const staff = profs.filter((p) => p.role === "trainer" || p.is_master).map((p) => ({ id: p.id, name: tNameOf(p), role: "trainer", tprofile: p.tprofile || {} }));
   const members = mem.map((r) => fromMemberRow(r, user.id, links));
@@ -3224,17 +3230,103 @@ function PlanPicker({ value, onChange }) {
   );
 }
 
-/* 강사 잠금: 구독 전에는 이 화면만 (결제 연동 전에는 구독 신청 → 마스터가 열어 줌) */
+/* ───────── 강사 구독 결제 (토스페이먼츠 자동결제, 2026-11-29) ─────────
+   카드 등록(토스 창) → 돌아오면 Edge Function(billing)이 빌링키 발급·첫 결제 → 등급·만료일은 서버가 바꿈.
+   클라이언트 키(test_ck_… / live_ck_…)는 공개해도 되는 값. 비어 있으면 예전처럼 마스터에게 구독 신청. */
+const TOSS_CLIENT_KEY = "";
+const tossKey = () => (typeof window !== "undefined" && window.CG_TOSS_CK) || TOSS_CLIENT_KEY;
+const billingOn = () => !!tossKey();
+// 판매자 정보: 사업자등록·통신판매업 신고 뒤 채워 주세요 (빈칸이면 "등록 중"으로 보여요). 약관 페이지(docs/legal)도 같이
+const BIZ = { name: "", owner: "", regNo: "", mailOrder: "", addr: "", tel: "", email: "" };
+const LEGAL = [["terms", "이용약관"], ["refund", "환불 정책"], ["privacy", "개인정보처리방침"]];
+const LegalLinks = ({ id }) => <span className="legal" id={id}>{LEGAL.map(([k, l], i) => <React.Fragment key={k}>{i > 0 && " · "}<a href={`legal/${k}.html`} target="_blank" rel="noopener" className="nw">{l}</a></React.Fragment>)}</span>;
+function BizInfo() {
+  const v = (x) => x || "등록 중";
+  return <p className="small muted bizinfo" id="biz-info">
+    <span className="nw">상호 {v(BIZ.name)}</span> · <span className="nw">대표 {v(BIZ.owner)}</span> · <span className="nw">사업자등록번호 {v(BIZ.regNo)}</span> · <span className="nw">통신판매업 {v(BIZ.mailOrder)}</span>{BIZ.addr && <> · {BIZ.addr}</>} · <span className="nw">문의 {v(BIZ.tel || BIZ.email)}</span>
+  </p>;
+}
+const mdDot = (iso) => (iso ? `${+iso.slice(5, 7)}.${+iso.slice(8, 10)}` : "");
+const addDaysISO = (iso, n) => { const d = new Date(iso + "T00:00:00"); d.setDate(d.getDate() + n); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+const PAY_KIND = { first: "첫 결제", renew: "정기 결제", upgrade: "등급 올리기" };
+const PAY_STATE = { done: "완료", failed: "실패", canceled: "환불", pending: "확인 중" };
+async function callBilling(sb, body) {
+  const { data, error } = await sb.functions.invoke("billing", { body });
+  if (error) throw new Error("결제 서버에 연결하지 못했어요. 잠시 뒤 다시 시도해 주세요.");
+  return data || { ok: false, error: "응답이 없어요." };
+}
+let tossLoading = null;
+function loadToss() {
+  if (window.TossPayments) return Promise.resolve(window.TossPayments);
+  if (!tossLoading) tossLoading = new Promise((ok, no) => {
+    const s = document.createElement("script"); s.src = "https://js.tosspayments.com/v2/standard";
+    s.onload = () => (window.TossPayments ? ok(window.TossPayments) : no(new Error("결제 창을 불러오지 못했어요.")));
+    s.onerror = () => { tossLoading = null; no(new Error("결제 창을 불러오지 못했어요. 인터넷 연결을 확인해 주세요.")); };
+    document.head.appendChild(s);
+  });
+  return tossLoading;
+}
+// 카드 등록 창 열기 → 성공하면 이 주소로 돌아와요(?billing=ok&plan=…&customerKey=…&authKey=…)
+async function startCardAuth(srv, plan) {
+  const { data: ck, error } = await srv.sb.rpc("billing_customer");
+  if (error) throw error;
+  const TP = await loadToss();
+  const base = location.href.split("?")[0].split("#")[0];
+  const payment = TP(tossKey()).payment({ customerKey: ck });
+  await payment.requestBillingAuth({
+    method: "CARD", successUrl: `${base}?billing=ok&plan=${plan}`, failUrl: `${base}?billing=fail`,
+    customerEmail: srv.user.email || undefined, customerName: srv.profile.display_name || undefined,
+  });
+}
+// 토스 창에서 돌아왔을 때 한 번 처리
+function useBillingReturn(srv, toast) {
+  const done = useRef(false);
+  useEffect(() => {
+    if (!srv || done.current) return;
+    const q = new URLSearchParams(location.search);
+    if (!q.get("billing")) return;
+    done.current = true;
+    const clean = () => { try { history.replaceState(null, "", location.pathname + location.hash); } catch (e) {} };
+    if (q.get("billing") === "fail") { clean(); if (q.get("code") !== "PAY_PROCESS_CANCELED") toast("카드 등록이 안 됐어요" + (q.get("message") ? `: ${q.get("message")}` : ".")); return; }
+    const body = { action: "issue", authKey: q.get("authKey"), customerKey: q.get("customerKey"), plan: q.get("plan") };
+    clean(); toast("카드를 확인하고 결제하는 중이에요…");
+    callBilling(srv.sb, body).then((r) => {
+      toast(r.ok ? (r.none ? "카드를 바꿨어요. 다음 결제부터 이 카드로 결제돼요." : `결제됐어요${r.amount ? ` (${won(r.amount)})` : ""}. 강사 기능을 모두 쓸 수 있어요.`) : r.error);
+      srv.reload();
+    }).catch((e) => { toast(errMsg(e)); srv.reload(); });
+  }, [srv]);
+}
+// 구독 상태 한 줄 (자동 결제 기준)
+function billLine(bill, plan) {
+  if (!bill || !bill.paid_until) return null;
+  const p = planOf(plan);
+  if (bill.fail_count > 0) return { warn: true, text: bill.fail_count >= 3 ? `결제가 세 번 안 돼서 구독이 멈췄어요. 카드를 바꾸면 바로 다시 결제해요.` : `결제가 안 됐어요${bill.last_error ? ` (${bill.last_error})` : ""}. 내일 아침 다시 시도해요. 카드를 바꾸면 바로 결제해요.` };
+  if (!bill.auto_renew) return { text: `자동 결제 해지됨 · ${mdDot(bill.paid_until)}까지 사용` };
+  const next = planOf(bill.next_plan) || p;
+  return { text: `다음 결제 ${mdDot(addDaysISO(bill.paid_until, 1))} · 월 ${won(next ? next.price : 0)}${bill.next_plan ? ` (${euro(next.name)} 바뀜)` : ""}` };
+}
+
+function AgreeBox({ on, set, plan }) {
+  const p = planOf(plan);
+  return <label className="agree" id="bill-agree"><input type="checkbox" checked={on} onChange={(e) => set(e.target.checked)} />
+    <span className="small">매달 같은 날 <b className="nw">{won(p.price)}</b>이 자동 결제돼요. 언제든 해지할 수 있고 해지해도 결제한 기간 끝까지 써요. <LegalLinks />에 동의해요.</span></label>;
+}
+
+/* 강사 잠금: 구독 전에는 이 화면만 */
 function TrainerLock() {
   const { srv } = useStore();
-  const [busy, setBusy] = useState(false), [msg, setMsg] = useState(""), [plan, setPlan] = useState(srv.profile.plan || "standard");
+  const [busy, setBusy] = useState(false), [msg, setMsg] = useState(""), [plan, setPlan] = useState(srv.profile.plan || "standard"), [agree, setAgree] = useState(false);
   const s = subState(srv.profile.sub_until);
+  const bill = srv.profile.billing;
+  const pay = billingOn();
   const ask = async () => {
     setBusy(true); setMsg("");
     const { data, error } = await srv.sb.rpc("request_subscription", { p_plan: plan });
     setBusy(false);
     setMsg(error ? errMsg(error) : data === "already" ? "오늘 이미 신청했어요. 마스터가 확인하면 바로 열려요." : "구독 신청을 보냈어요. 마스터가 확인하면 바로 열려요.");
   };
+  const card = async () => { setBusy(true); setMsg(""); try { await startCardAuth(srv, plan); } catch (e) { setMsg(errMsg(e)); } setBusy(false); };
+  const again = async () => { setBusy(true); setMsg(""); try { const r = await callBilling(srv.sb, { action: "start", plan }); setMsg(r.ok ? "결제됐어요. 잠시만요…" : r.error); await srv.reload(); } catch (e) { setMsg(errMsg(e)); } setBusy(false); };
   const check = async () => { setBusy(true); await srv.reload(); setBusy(false); setMsg("아직 잠겨 있어요. 열리면 이 화면이 바로 사라져요."); };
   return (
     <div className="stack lockwrap" id="trainer-lock">
@@ -3250,10 +3342,20 @@ function TrainerLock() {
         <p className="small" style={{ marginTop: 12 }}><b className="gold">등급을 고르세요</b> · 연결할 회원 수에 맞게</p>
         <PlanPicker value={plan} onChange={setPlan} />
         <p className="small muted">회원은 Crack GYM을 무료로 써요. 요금은 강사 구독만 있어요.</p>
-        {srv.profile.sub_until && !s.on && <p className="small warnc">구독이 {s.label.replace("만료 · ", "")}에 끝났어요.</p>}
-        <button className="btn wide" id="lock-sub" disabled={busy} onClick={ask}>{busy ? "잠시만요…" : `${planOf(plan).name} · 월 ${won(planOf(plan).price)} 구독 신청`}</button>
-        {msg && <p className="small" id="lock-msg" role="status">{msg}</p>}
-        <p className="small muted">결제 기능은 준비 중이에요. 지금은 신청하면 마스터가 확인하고 열어 드려요.</p>
+        {srv.profile.sub_until && !s.on && <p className="small warnc">구독이 {s.label.replace("만료 · ", "")}에 끝났어요.{bill && bill.fail_count >= 3 ? " 카드 결제가 세 번 안 됐어요." : ""}</p>}
+        {pay ? <>
+          <AgreeBox on={agree} set={setAgree} plan={plan} />
+          {bill && bill.card ? <>
+            <button className="btn wide" id="lock-again" disabled={busy || !agree} onClick={again}>{busy ? "잠시만요…" : "등록된 카드로 구독하기"}</button>
+            <p className="small muted" id="lock-card">등록된 카드 {bill.card} · <button className="linkbtn" disabled={busy || !agree} onClick={card}>다른 카드 등록</button></p>
+          </> : <button className="btn wide" id="lock-pay" disabled={busy || !agree} onClick={card}>{busy ? "잠시만요…" : "카드 등록하고 구독하기"}</button>}
+          {msg && <p className="small" id="lock-msg" role="status">{msg}</p>}
+          <p className="small muted">결제는 토스페이먼츠가 안전하게 처리해요. 카드 번호는 Crack GYM에 저장되지 않아요.</p>
+        </> : <>
+          <button className="btn wide" id="lock-sub" disabled={busy} onClick={ask}>{busy ? "잠시만요…" : `${planOf(plan).name} · 월 ${won(planOf(plan).price)} 구독 신청`}</button>
+          {msg && <p className="small" id="lock-msg" role="status">{msg}</p>}
+          <p className="small muted">결제 기능은 준비 중이에요. 지금은 신청하면 마스터가 확인하고 열어 드려요.</p>
+        </>}
         <button className="btn ghost small" id="lock-check" disabled={busy} onClick={check}>열렸는지 확인</button>
       </Card>
       <p className="small muted center">강사 프로필은 지금도 오른쪽 위 사람 아이콘에서 쓸 수 있어요.</p>
@@ -3261,26 +3363,83 @@ function TrainerLock() {
   );
 }
 
-/* 강사: 내 구독 등급 · 회원 수 · 등급 바꾸기 신청 */
+/* 결제 내역 (최근 12개) */
+function PayHistory({ srv }) {
+  const [rows, setRows] = useState(null);
+  useEffect(() => { srv.sb.from("payments").select("*").eq("trainer_id", srv.user.id).order("id", { ascending: false }).limit(12).then((r) => setRows(r.data || [])); }, []);
+  if (!rows) return <p className="small muted">불러오는 중…</p>;
+  if (!rows.length) return <p className="small muted" id="pay-none">결제 내역이 아직 없어요.</p>;
+  return <ul className="clist paylist" id="pay-list">{rows.map((r) => <li key={r.id} data-pay={r.kind}>
+    <span><b className="nw">{won(r.amount)}</b> <span className="small nw">{PAY_KIND[r.kind]} · {planOf(r.plan)?.name || ""}</span>{" "}
+      <span className="small muted nw">{mdDot(String(r.created_at).slice(0, 10))}{r.period_start && r.kind !== "upgrade" ? ` · ${mdDot(r.period_start)}~${mdDot(r.period_end)}` : ""}</span></span>
+    <span className="row nowrap"><span className={"pill" + (r.status === "done" ? " ok" : r.status === "failed" ? " bad" : "")}>{PAY_STATE[r.status]}</span>{r.receipt_url && <a className="small" href={r.receipt_url} target="_blank" rel="noopener">영수증</a>}</span>
+  </li>)}</ul>;
+}
+
+/* 강사: 내 구독 등급 · 회원 수 · 등급 바꾸기 · 카드 · 해지 · 결제 내역 */
 function TrainerPlanCard() {
   const { srv } = useStore();
   const q = useMemberQuota();
   const s = subState(srv.profile.sub_until);
-  const [open, setOpen] = useState(false), [plan, setPlan] = useState(srv.profile.plan || "standard"), [msg, setMsg] = useState(""), [busy, setBusy] = useState(false);
+  const bill = srv.profile.billing;
+  const pay = billingOn();
+  const [open, setOpen] = useState(""), [plan, setPlan] = useState(srv.profile.plan || "standard"), [msg, setMsg] = useState(""), [busy, setBusy] = useState(false), [quote, setQuote] = useState(null), [refund, setRefund] = useState(false);
+  const paid = !!(bill && bill.paid_until && bill.paid_until >= todayISO());
+  useEffect(() => { if (pay && paid && srv.sb && !srv.master) srv.sb.rpc("refund_ok").then((r) => setRefund(r.data === true)); }, [bill && bill.paid_until]);
+  const cur = planOf(srv.profile.plan), sel = planOf(plan);
+  const up = pay && paid && cur && sel.price > cur.price, down = pay && paid && cur && sel.price < cur.price;
+  useEffect(() => { setQuote(null); if (open === "plan" && up) srv.sb.rpc("billing_quote", { p_plan: plan }).then((r) => setQuote(r.error ? { error: errMsg(r.error) } : { amount: r.data })); }, [open, plan]);
   if (srv.master) return (
     <Card title="내 구독" right={<span className="pill ok" id="tplan-state">마스터</span>}>
       <p className="small" id="tplan-line">프로 등급과 같은 기능 · <span className="nw">구독료 면제</span></p>
     </Card>);
   if (!q) return null;
-  const ask = async () => { setBusy(true); const { data, error } = await srv.sb.rpc("request_subscription", { p_plan: plan }); setBusy(false); setMsg(error ? errMsg(error) : data === "already" ? "오늘 이미 신청했어요." : "등급 변경을 신청했어요. 마스터가 확인하면 바뀌어요."); };
+  const run = async (fn, okMsg) => { setBusy(true); setMsg(""); try { const r = await fn(); if (r && r.error) throw r.error; if (r && r.ok === false) throw new Error(r.error); setMsg(typeof okMsg === "function" ? okMsg(r) : okMsg); setOpen(""); await srv.reload(); } catch (e) { setMsg(errMsg(e)); } setBusy(false); };
+  const ask = () => run(() => srv.sb.rpc("request_subscription", { p_plan: plan }).then((r) => (r.error ? r : { ok: true, already: r.data === "already" })), (r) => (r.already ? "오늘 이미 신청했어요." : "등급 변경을 신청했어요. 마스터가 확인하면 바뀌어요."));
+  const doUp = () => run(() => callBilling(srv.sb, { action: "upgrade", plan }), (r) => (r.free ? `${euro(sel.name)} 바꿨어요.` : `${won(r.amount)} 결제하고 ${euro(sel.name)} 바꿨어요.`));
+  const doDown = () => run(() => srv.sb.rpc("billing_set_next_plan", { p_plan: plan }), plan === srv.profile.plan ? "등급 내리기 예약을 취소했어요." : `다음 결제일부터 ${euro(sel.name)} 바뀌어요.`);
+  const card = async () => { setBusy(true); setMsg(""); try { await startCardAuth(srv, srv.profile.plan || plan); } catch (e) { setMsg(errMsg(e)); } setBusy(false); };
+  const auto = (on) => run(() => srv.sb.rpc("billing_set_auto", { p_on: on }), on ? "자동 결제를 다시 켰어요." : `자동 결제를 해지했어요. ${mdDot(bill.paid_until)}까지는 그대로 써요.`);
+  const doRefund = () => run(() => callBilling(srv.sb, { action: "refund" }), (r) => `${won(r.amount)} 환불했어요. 카드사에 따라 3~7일 걸려요.`);
+  const bl = pay ? billLine(bill, srv.profile.plan) : null;
   return (
     <Card title="내 구독" right={<span className={"pill" + (s.on ? " ok" : "")} id="tplan-state">{q.plan ? q.plan.name : "등급 없음"}</span>}>
       <p className="small" id="tplan-line">{q.plan ? <>월 {won(q.plan.price)} · <QuotaText q={q} /> · <span className="nw">{s.label}</span></> : "등급이 아직 정해지지 않았어요."}</p>
-      {!open ? <button className="btn ghost small" id="tplan-change" onClick={() => setOpen(true)}>등급 바꾸기</button> : <>
+      {bl && <p className={"small" + (bl.warn ? " warn" : " muted")} id="tplan-bill">{bl.text}</p>}
+      {pay && bill && bill.card && <p className="small muted" id="tplan-card">결제 카드 {bill.card}</p>}
+      {pay && !paid && <p className="small muted">자동 결제가 아직 없어요. 잠금 화면이나 아래 카드 등록으로 시작해요.</p>}
+      {!open && <div className="row wrap" id="tplan-btns">
+        <button className="btn ghost small" id="tplan-change" onClick={() => setOpen("plan")}>등급 바꾸기</button>
+        {pay && <button className="btn ghost small" id="tplan-cardbtn" disabled={busy} onClick={card}>{bill && bill.card ? "카드 바꾸기" : "카드 등록"}</button>}
+        {pay && bill && bill.paid_until && <button className="btn ghost small" id="tplan-history" onClick={() => setOpen("history")}>결제 내역</button>}
+        {pay && paid && (bill.auto_renew ? <button className="btn ghost small" id="tplan-cancel" onClick={() => setOpen("cancel")}>해지하기</button> : <button className="btn ghost small" id="tplan-resume" disabled={busy || !bill.card} onClick={() => auto(true)}>자동 결제 다시 켜기</button>)}
+        {pay && refund && <button className="btn ghost small" id="tplan-refund" onClick={() => setOpen("refund")}>환불 신청</button>}
+      </div>}
+      {open === "plan" && <>
         <PlanPicker value={plan} onChange={setPlan} />
-        <div className="row wrap"><button className="btn small" disabled={busy} onClick={ask}>{euro(planOf(plan).name)} 변경 신청</button><button className="btn ghost small" onClick={() => setOpen(false)}>닫기</button></div>
+        {!pay || !paid ? <div className="row wrap"><button className="btn small" disabled={busy} onClick={ask}>{euro(sel.name)} 변경 신청</button><button className="btn ghost small" onClick={() => setOpen("")}>닫기</button></div> : <>
+          <p className="small" id="tplan-quote">{up ? (quote == null ? "차액 계산 중…" : quote.error ? quote.error : quote.amount ? <>지금 <b className="gold nw">{won(quote.amount)}</b>(남은 기간 차액)을 결제하고 바로 바뀌어요.</> : "남은 기간이 짧아 추가 결제 없이 바로 바뀌어요.") :
+            down ? <>다음 결제일({mdDot(addDaysISO(bill.paid_until, 1))})부터 바뀌어요. 지금 회원은 그대로 두고, 한도를 넘으면 새 회원 추가만 막혀요.</> :
+            bill.next_plan ? "지금 등급을 고르면 등급 내리기 예약이 취소돼요." : "지금 쓰는 등급이에요."}</p>
+          <div className="row wrap">
+            {up && <button className="btn small" id="tplan-up" disabled={busy || !quote || !!quote.error} onClick={doUp}>{euro(sel.name)} 올리기</button>}
+            {down && <button className="btn small" id="tplan-down" disabled={busy} onClick={doDown}>{euro(sel.name)} 내리기 예약</button>}
+            {!up && !down && bill.next_plan && <button className="btn small" id="tplan-keep" disabled={busy} onClick={doDown}>예약 취소</button>}
+            <button className="btn ghost small" onClick={() => setOpen("")}>닫기</button>
+          </div>
+        </>}
       </>}
-      {msg && <p className="small" role="status">{msg}</p>}
+      {open === "history" && <><PayHistory srv={srv} /><button className="btn ghost small" onClick={() => setOpen("")}>닫기</button></>}
+      {open === "cancel" && <div className="stack" id="tplan-cancel-ask">
+        <p className="small">해지하면 다음 결제({mdDot(addDaysISO(bill.paid_until, 1))})부터 결제되지 않아요. {mdDot(bill.paid_until)}까지는 지금처럼 쓰고, 그 뒤에는 강사 기능이 잠겨요. 회원과 기록은 그대로 남아요.</p>
+        <div className="row wrap"><button className="btn danger small" id="tplan-cancel-ok" disabled={busy} onClick={() => auto(false)}>해지하기</button><button className="btn ghost small" onClick={() => setOpen("")}>계속 쓰기</button></div>
+      </div>}
+      {open === "refund" && <div className="stack" id="tplan-refund-ask">
+        <p className="small">첫 결제 후 7일 안이고 연결한 회원이 없어서 전액 환불할 수 있어요. 환불하면 바로 구독이 끝나고 강사 기능이 잠겨요.</p>
+        <div className="row wrap"><button className="btn danger small" id="tplan-refund-ok" disabled={busy} onClick={doRefund}>전액 환불</button><button className="btn ghost small" onClick={() => setOpen("")}>닫기</button></div>
+      </div>}
+      {msg && <p className="small" id="tplan-msg" role="status">{msg}</p>}
+      {pay && <p className="small muted" style={{ marginTop: 8 }}><LegalLinks id="tplan-legal" /></p>}
     </Card>
   );
 }
@@ -3498,6 +3657,7 @@ function App() {
   const navOn = PARENT[cur] && subOk(cur) ? PARENT[cur] : cur;
   const subSeg = (parent) => <Seg value={cur} options={SUBTABS[parent === "member" && role !== "member" ? "memberT" : parent]} onChange={(k) => go(k, "list")} />;
   const unread = notes.filter((n) => !n.read).length;
+  useBillingReturn(srv, alertMsg);
   const locked = !!srv && role === "trainer" && !srv.master && !subState(profile.sub_until).on;
   const quota = srv && role === "trainer" && !srv.master ? quotaOf(db, userId, profile.plan, false) : null;
   const openNote = (n) => {
@@ -3507,6 +3667,7 @@ function App() {
     else if (n.kind === "subreq") go("master");
     else if (n.kind === "chat") { if (role === "member") { tabCmd("tempt-trainers", { chat: n.ref }); go("trainers"); } else { tabCmd("tempt-inbox", { chat: n.ref }); go("inbox"); } }
     else if (n.kind === "consult") { tabCmd("tempt-inbox", {}); go("inbox"); }
+    else if (n.kind === "billing") setAcct(true);
     else if (n.kind === "link") { if (role === "member") go("trainers"); else if (n.ref && db.members.some((m) => m.id === n.ref)) ctx.openMember(n.ref); else go("member", "list"); }
   };
 
@@ -3569,8 +3730,11 @@ function App() {
         {mode === "local" && <div className="notice">지금은 이 기기에만 저장됩니다. 일정·과제·강사 연결은 <button className="linkbtn" onClick={() => (cfg ? goLogin() : setAcct(true))}>{cfg ? "로그인" : "서버 연결"}</button>하면 쓸 수 있어요.{db.sample && <> 아래는 예시 회원 2명의 샘플입니다. <button className="linkbtn" onClick={() => setDB({ sample: false, activeId: null, members: [], measurements: [], sessions: [], exercises: db.exercises || DEFAULT_EXERCISES })}>모두 비우기</button></>}</div>}
         {mode === "server" && sync.state === "error" && <div className="notice bad">{sync.msg} <button className="linkbtn" onClick={flush}>다시 저장</button></div>}
         {toast && <div className="toast" role="status">{toast}</div>}
+        {srv && billingOn() && !locked && profile.billing && profile.billing.fail_count > 0 && <div className="notice bad" id="bill-fail">구독 결제가 안 됐어요. {subState(profile.sub_until).on ? `${mdDot(profile.sub_until)}까지 카드를 바꾸지 않으면 강사 기능이 잠겨요.` : ""} <button className="linkbtn" onClick={() => setAcct(true)}>카드 바꾸기</button></div>}
         <main className="main">{body()}
           <p className="foot">이 앱의 수치는 공인 공식에 따른 추정치이며 의료적 진단을 대신하지 않습니다. <button className="linkbtn" id="foot-refs" onClick={() => setRefs({ ids: null })}>근거·데이터 구조 보기</button>{mode === "local" && <> <button className="linkbtn" onClick={() => { setDB(sampleDB()); }}>샘플 데이터 다시 불러오기</button></>}</p>
+          <p className="foot" id="foot-legal"><LegalLinks /></p>
+          <BizInfo />
         </main>
         {!locked && <nav className={"nav n" + tabs.length} style={{ gridTemplateColumns: `repeat(${tabs.length},1fr)` }}>
           {tabs.map(([k, l]) => <button key={k} data-tab={k} className={navOn === k ? "on" : ""} onClick={() => go(k, "list")} aria-current={navOn === k ? "page" : undefined}>
