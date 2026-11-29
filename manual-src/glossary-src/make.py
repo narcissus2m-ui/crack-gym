@@ -119,6 +119,13 @@ G = [
    "피로, 잦은 부상, 생리 불순, 골밀도 저하, 기분 변화, 운동 수행 저하로 이어질 수 있어요. 에너지 가용성이 계속 30kcal/kg 아래라면 섭취량을 늘리거나 감량 속도를 늦추세요."],
   "영양 탭 조언"),
 ]),
+("강사 찾기 · 상담", [
+ ("consult","상담 요청서","여러 강사에게 한꺼번에 보내는 상담 요청",
+  ["회원이 <b>받고 싶은 지역과 서비스</b>, 목표나 가능한 시간을 적어 보내면, 그 지역에서 활동하고 그 서비스를 하는 강사들에게 한꺼번에 가는 요청이에요. 회원은 하루에 한 번 보낼 수 있어요.",
+   "강사가 <b>상담 시작</b>을 누르면 1:1 채팅방이 열리고 회원에게 알림이 가요. 전화번호는 서로 보이지 않아요.",
+   "강사 구독 등급마다 <b>1주(월요일 0시~일요일)</b>에 받을 수 있는 수가 달라요: 베이직 5건, 스탠다드 10건, 프로 무제한. 이번 주 한도가 찬 강사에게는 요청서가 가지 않고, 다음 주 월요일에 다시 받아요. 회원이 프로필에서 직접 누르는 <b>문의하기</b>는 한도에 세지 않아요."],
+  "내 강사 › 강사 찾기, 강사 회원 탭 › 문의"),
+]),
 ("심박 · 유산소", [
  ("bpm","bpm","beats per minute",["1분 동안 심장이 뛰는 횟수예요. 심박수의 단위로 써요."],"심박 탭, 홈 심박 존"),
  ("hrmax","최대심박 (HRmax)","Maximum Heart Rate",
@@ -189,7 +196,7 @@ G = [
 ]),
 ]
 keys=[e[0] for g in G for e in g[1]]
-need="rir rpe 1rm rm rmf volume hyper joint inbody smm bf lbm bmi ffmi ace bmr tdee act mifflin katch macro keto carni ea reds hrmax rhr hrr karvonen tanaka zone bpm vo2 lt mito interval glyco ketoflu usage pace finish renew".split()
+need="rir rpe 1rm rm rmf volume hyper joint inbody smm bf lbm bmi ffmi ace bmr tdee act mifflin katch macro keto carni ea reds hrmax rhr hrr karvonen tanaka zone bpm vo2 lt mito interval glyco ketoflu usage pace finish renew consult".split()
 assert sorted(keys)==sorted(need),(set(need)-set(keys),set(keys)-set(need))
 toc=''.join(f'<li><a href="#g{i}">{n}</a></li>' for i,(n,_) in enumerate(G))
 body=''
