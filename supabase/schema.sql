@@ -792,3 +792,270 @@ create policy session_media_delete on storage.objects for delete to authenticate
 -- ───────── 12. 마스터 지정 (한 번만, 직접 실행) ─────────
 -- 앱에서 가입한 뒤 아래 줄의 이메일을 바꿔 SQL Editor에서 실행하세요.
 --   update public.profiles set is_master = true, role = 'trainer' where id = (select id from auth.users where email = '내이메일@example.com');
+
+-- ───────── 13. 강사 찾기 · 문의 채팅 · 상담 요청 (2026-11-30) ─────────
+-- 강사 프로필(tprofile)에 regions(["서울 강남구", "경기"] = 시·도 전체), services(["diet", ...]), listed(찾기에 보이기) 추가.
+-- 회원은 지역·서비스로 강사를 찾아 1:1 문의(채팅)를 열거나, 상담 요청서를 보내 조건이 맞는 강사들에게 한꺼번에 보냄.
+-- 강사 등급별 1주(월~일, 한국 시간)에 받는 상담 요청서: 베이직 5 · 스탠다드 10 · 프로 무제한. 직접 문의는 세지 않음.
+
+-- 등급별 주간 상담 요청 한도 (null = 무제한)
+create or replace function public.consult_limit(p text) returns int
+language sql immutable as $$
+  select case p when 'basic' then 5 when 'standard' then 10 when 'pro' then null else 0 end;
+$$;
+-- 이번 주 월요일 0시 (한국 시간)
+create or replace function public.kst_week_start() returns timestamptz
+language sql stable as $$ select (date_trunc('week', now() at time zone 'Asia/Seoul')) at time zone 'Asia/Seoul'; $$;
+
+-- 찾기에 보이는 강사: 구독 중(마스터 포함) + 찾기에 보이기 켬
+create or replace function public.listed_trainer(p public.profiles) returns boolean
+language sql stable as $$
+  select (p.role = 'trainer' or p.is_master) and (p.is_master or p.sub_until >= public.kst_today()) and coalesce((p.tprofile->>'listed')::boolean, false);
+$$;
+-- 강사 활동 지역이 검색 지역에 맞는지. sido만 주면 그 시·도의 모든 구역, 강사가 시·도 전체("경기")를 고르면 그 안 모든 구역에 맞음
+create or replace function public.region_match(regions jsonb, sido text, sigungu text) returns boolean
+language sql immutable as $$
+  select coalesce(sido, '') = '' or exists (select 1 from jsonb_array_elements_text(coalesce(regions, '[]'::jsonb)) r(v)
+    where r.v = sido or (coalesce(sigungu, '') = '' and r.v like sido || ' %') or r.v = sido || ' ' || sigungu);
+$$;
+create or replace function public.service_match(services jsonb, want text[]) returns boolean
+language sql immutable as $$
+  select coalesce(cardinality(want), 0) = 0 or exists (select 1 from jsonb_array_elements_text(coalesce(services, '[]'::jsonb)) s(v) where s.v = any(want));
+$$;
+
+-- 강사 찾기: 공개해도 되는 프로필만 돌려줌 (실명·연락처·등급 없음)
+drop function if exists public.find_trainers(text, text, text);
+create or replace function public.find_trainers(sido text default null, sigungu text default null, service text default null)
+returns table (id uuid, name text, nickname text, philosophy text, career text, certs text, regions jsonb, services jsonb)
+language sql stable security definer set search_path = public as $$
+  select p.id, public.tname(p.id), coalesce(p.tprofile->>'nickname', ''), coalesce(p.tprofile->>'philosophy', ''), coalesce(p.tprofile->>'career', ''), coalesce(p.tprofile->>'certs', ''),
+    coalesce(p.tprofile->'regions', '[]'::jsonb), coalesce(p.tprofile->'services', '[]'::jsonb)
+  from public.profiles p
+  where auth.uid() is not null and p.id <> auth.uid() and public.listed_trainer(p)
+    and public.region_match(p.tprofile->'regions', sido, sigungu)
+    and public.service_match(p.tprofile->'services', case when coalesce(service, '') = '' then null else array[service] end)
+  order by public.tname(p.id), p.id
+  limit 100;
+$$;
+
+-- 상담 요청서 (회원 1명 → 조건 맞는 강사 여럿)
+create table if not exists public.consults (
+  id uuid primary key default gen_random_uuid(),
+  member_uid uuid not null references public.profiles(id) on delete cascade,
+  sido text not null default '',
+  sigungu text not null default '',
+  services text[] not null default '{}',
+  memo text not null default '' check (char_length(memo) <= 500),
+  created_at timestamptz not null default now()
+);
+create table if not exists public.consult_targets (
+  consult_id uuid not null references public.consults(id) on delete cascade,
+  trainer_id uuid not null references public.profiles(id) on delete cascade,
+  status text not null default 'pending' check (status in ('pending', 'accepted', 'declined')),
+  created_at timestamptz not null default now(),
+  decided_at timestamptz,
+  primary key (consult_id, trainer_id)
+);
+create index if not exists consult_targets_trainer_idx on public.consult_targets(trainer_id, created_at desc);
+
+-- 1:1 채팅방 (회원 계정 ↔ 강사, 한 쌍에 하나)
+create table if not exists public.chat_rooms (
+  id uuid primary key default gen_random_uuid(),
+  trainer_id uuid not null references public.profiles(id) on delete cascade,
+  member_uid uuid not null references public.profiles(id) on delete cascade,
+  consult_id uuid references public.consults(id) on delete set null,
+  created_at timestamptz not null default now(),
+  last_at timestamptz not null default now(),
+  trainer_read timestamptz not null default now(),
+  member_read timestamptz not null default now(),
+  unique (trainer_id, member_uid)
+);
+create table if not exists public.chat_messages (
+  id bigserial primary key,
+  room_id uuid not null references public.chat_rooms(id) on delete cascade,
+  sender uuid references public.profiles(id) on delete set null,
+  body text not null check (char_length(body) between 1 and 1000),
+  created_at timestamptz not null default now()
+);
+create index if not exists chat_messages_room_idx on public.chat_messages(room_id, id);
+
+create or replace function public.in_room(rid uuid) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.chat_rooms r where r.id = rid and auth.uid() in (r.trainer_id, r.member_uid));
+$$;
+create or replace function public.pname(uid uuid) returns text
+language sql stable security definer set search_path = public as $$
+  select coalesce(nullif(p.display_name, ''), '회원') from public.profiles p where p.id = uid;
+$$;
+
+-- 회원이 강사에게 문의: 채팅방을 열고(이미 있으면 그 방) 방 id를 돌려줌
+create or replace function public.open_chat(tid uuid) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare me public.profiles; t public.profiles; rid uuid;
+begin
+  select * into me from public.profiles where id = auth.uid();
+  if me.id is null then raise exception 'not_signed_in'; end if;
+  if me.role <> 'member' or me.is_master then raise exception 'member_only'; end if;
+  select id into rid from public.chat_rooms where trainer_id = tid and member_uid = me.id;
+  if rid is not null then return rid; end if;
+  select * into t from public.profiles where id = tid;
+  if t.id is null or not (public.listed_trainer(t) or exists (select 1 from public.member_trainers mt join public.members m on m.id = mt.member_id where mt.trainer_id = tid and m.user_id = me.id)) then
+    raise exception 'trainer_not_found';
+  end if;
+  insert into public.chat_rooms (trainer_id, member_uid) values (tid, me.id) returning id into rid;
+  return rid;
+end $$;
+
+-- 메시지 보내기 (상대가 아직 안 읽은 채팅 알림이 있으면 알림은 한 번만)
+create or replace function public.send_chat(rid uuid, msg text) returns bigint
+language plpgsql security definer set search_path = public as $$
+declare r public.chat_rooms; other uuid; mid bigint; first boolean;
+begin
+  select * into r from public.chat_rooms where id = rid;
+  if r.id is null or auth.uid() not in (r.trainer_id, r.member_uid) then raise exception 'not_in_room'; end if;
+  msg := btrim(coalesce(msg, ''));
+  if msg = '' then raise exception 'empty_message'; end if;
+  if char_length(msg) > 1000 then msg := left(msg, 1000); end if;
+  first := not exists (select 1 from public.chat_messages where room_id = rid);
+  insert into public.chat_messages (room_id, sender, body) values (rid, auth.uid(), msg) returning id into mid;
+  if auth.uid() = r.trainer_id then
+    update public.chat_rooms set last_at = now(), trainer_read = now() where id = rid; other := r.member_uid;
+  else
+    update public.chat_rooms set last_at = now(), member_read = now() where id = rid; other := r.trainer_id;
+  end if;
+  if not exists (select 1 from public.notifications n where n.user_id = other and n.kind = 'chat' and n.ref = rid::text and not n.read) then
+    perform public.notify_user(other, 'chat', case when first and auth.uid() = r.member_uid then '새 문의' else '새 메시지' end,
+      case when auth.uid() = r.trainer_id then public.tname(auth.uid()) || ' 강사: ' else public.pname(auth.uid()) || ' 회원: ' end || left(msg, 60), rid::text);
+  end if;
+  return mid;
+end $$;
+
+create or replace function public.read_chat(rid uuid) returns void
+language sql security definer set search_path = public as $$
+  update public.chat_rooms set trainer_read = case when trainer_id = auth.uid() then now() else trainer_read end,
+    member_read = case when member_uid = auth.uid() then now() else member_read end
+  where id = rid and auth.uid() in (trainer_id, member_uid);
+  update public.notifications set read = true where user_id = auth.uid() and kind = 'chat' and ref = rid::text;
+$$;
+
+-- 내 채팅 목록: 상대 이름 · 마지막 메시지 · 안 읽은 수
+drop function if exists public.my_chats();
+create or replace function public.my_chats()
+returns table (id uuid, trainer_id uuid, member_uid uuid, other_name text, last_body text, last_at timestamptz, unread int, from_consult boolean)
+language sql stable security definer set search_path = public as $$
+  select r.id, r.trainer_id, r.member_uid,
+    case when r.trainer_id = auth.uid() then public.pname(r.member_uid) else public.tname(r.trainer_id) end,
+    coalesce((select m.body from public.chat_messages m where m.room_id = r.id order by m.id desc limit 1), ''),
+    r.last_at,
+    (select count(*)::int from public.chat_messages m where m.room_id = r.id and m.sender is distinct from auth.uid()
+      and m.created_at > case when r.trainer_id = auth.uid() then r.trainer_read else r.member_read end),
+    r.consult_id is not null
+  from public.chat_rooms r where auth.uid() in (r.trainer_id, r.member_uid)
+    and (r.member_uid = auth.uid() or exists (select 1 from public.chat_messages m where m.room_id = r.id))   -- 강사에겐 첫 메시지가 온 방만
+  order by r.last_at desc;
+$$;
+
+-- 상담 요청 보내기: 회원은 하루 한 번. 지역·서비스가 맞고 이번 주 한도가 남은 강사에게만 감
+drop function if exists public.send_consult(text, text, text[], text);
+create or replace function public.send_consult(sido text, sigungu text, services text[], memo text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare me public.profiles; cid uuid; matched int := 0; sent int := 0; t public.profiles; lim int;
+begin
+  select * into me from public.profiles where id = auth.uid();
+  if me.id is null then raise exception 'not_signed_in'; end if;
+  if me.role <> 'member' or me.is_master then raise exception 'member_only'; end if;
+  if coalesce(sido, '') = '' then raise exception 'region_required'; end if;
+  if exists (select 1 from public.consults c where c.member_uid = me.id and (c.created_at at time zone 'Asia/Seoul')::date = public.kst_today()) then
+    raise exception 'consult_daily';
+  end if;
+  insert into public.consults (member_uid, sido, sigungu, services, memo)
+    values (me.id, sido, coalesce(sigungu, ''), coalesce(services, '{}'), left(btrim(coalesce(memo, '')), 500)) returning id into cid;
+  for t in select p.* from public.profiles p where p.id <> me.id and public.listed_trainer(p)
+      and public.region_match(p.tprofile->'regions', sido, sigungu) and public.service_match(p.tprofile->'services', services)
+      order by random() loop
+    matched := matched + 1;
+    lim := case when t.is_master then null else public.consult_limit(t.plan) end;
+    if lim is not null and (select count(*) from public.consult_targets ct where ct.trainer_id = t.id and ct.created_at >= public.kst_week_start()) >= lim then continue; end if;
+    insert into public.consult_targets (consult_id, trainer_id) values (cid, t.id);
+    perform public.notify_user(t.id, 'consult', '새 상담 요청', coalesce(nullif(me.display_name, ''), '회원') || ' 회원 · ' || btrim(sido || ' ' || coalesce(sigungu, '')), cid::text);
+    sent := sent + 1;
+  end loop;
+  if sent = 0 then delete from public.consults where id = cid; end if;   -- 아무에게도 안 갔으면 오늘 횟수에 안 셈
+  return jsonb_build_object('sent', sent, 'matched', matched);
+end $$;
+
+-- 강사가 받은 상담 요청서 (이번 주 받은 수·한도 포함)
+drop function if exists public.consult_inbox();
+create or replace function public.consult_inbox()
+returns table (consult_id uuid, member_name text, sido text, sigungu text, services text[], memo text, status text, created_at timestamptz, room_id uuid)
+language sql stable security definer set search_path = public as $$
+  select c.id, public.pname(c.member_uid), c.sido, c.sigungu, c.services, c.memo, ct.status, ct.created_at,
+    (select r.id from public.chat_rooms r where r.trainer_id = ct.trainer_id and r.member_uid = c.member_uid)
+  from public.consult_targets ct join public.consults c on c.id = ct.consult_id
+  where ct.trainer_id = auth.uid()
+  order by ct.created_at desc limit 100;
+$$;
+create or replace function public.consult_quota() returns jsonb
+language sql stable security definer set search_path = public as $$
+  select jsonb_build_object('used', (select count(*) from public.consult_targets ct where ct.trainer_id = p.id and ct.created_at >= public.kst_week_start()),
+    'limit', case when p.is_master then null else public.consult_limit(p.plan) end)
+  from public.profiles p where p.id = auth.uid();
+$$;
+-- 회원이 보낸 상담 요청서 (보낸 강사 수 · 상담 시작한 강사 수)
+drop function if exists public.my_consults();
+create or replace function public.my_consults()
+returns table (id uuid, sido text, sigungu text, services text[], memo text, created_at timestamptz, sent int, accepted int)
+language sql stable security definer set search_path = public as $$
+  select c.id, c.sido, c.sigungu, c.services, c.memo, c.created_at,
+    (select count(*)::int from public.consult_targets ct where ct.consult_id = c.id),
+    (select count(*)::int from public.consult_targets ct where ct.consult_id = c.id and ct.status = 'accepted')
+  from public.consults c where c.member_uid = auth.uid() order by c.created_at desc limit 30;
+$$;
+
+-- 강사가 상담 요청서에 답함: 상담 시작이면 채팅방을 열고 요청 내용을 첫 메시지로
+create or replace function public.decide_consult(cid uuid, ok boolean) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare ct public.consult_targets; c public.consults; rid uuid; snames text;
+begin
+  select * into ct from public.consult_targets where consult_id = cid and trainer_id = auth.uid();
+  if ct.consult_id is null then raise exception 'not_found'; end if;
+  if not public.is_active_trainer() then raise exception 'trainer_inactive'; end if;
+  select * into c from public.consults where id = cid;
+  if not ok then
+    update public.consult_targets set status = 'declined', decided_at = now() where consult_id = cid and trainer_id = auth.uid() and status = 'pending';
+    return null;
+  end if;
+  update public.consult_targets set status = 'accepted', decided_at = coalesce(decided_at, now()) where consult_id = cid and trainer_id = auth.uid();
+  select id into rid from public.chat_rooms where trainer_id = auth.uid() and member_uid = c.member_uid;
+  if rid is null then
+    insert into public.chat_rooms (trainer_id, member_uid, consult_id) values (auth.uid(), c.member_uid, cid) returning id into rid;
+    insert into public.chat_messages (room_id, sender, body) values (rid, c.member_uid,
+      '[상담 요청] ' || btrim(c.sido || ' ' || c.sigungu) || case when cardinality(c.services) > 0 then ' · ' || array_length(c.services, 1) || '개 서비스' else '' end
+      || case when c.memo <> '' then E'\n' || c.memo else '' end);
+    perform public.notify_user(c.member_uid, 'chat', '상담 시작', public.tname(auth.uid()) || ' 강사가 상담 요청에 답했어요. 채팅으로 이야기해 보세요.', rid::text);
+  end if;
+  return rid;
+end $$;
+
+-- 접근 규칙: 채팅 메시지는 방 참여자만 읽음. 쓰기·방 만들기·요청서는 위 함수로만
+grant select, insert, update, delete on public.consults, public.consult_targets, public.chat_rooms, public.chat_messages to authenticated;
+grant usage, select on sequence public.chat_messages_id_seq to authenticated;
+alter table public.consults enable row level security;
+alter table public.consult_targets enable row level security;
+alter table public.chat_rooms enable row level security;
+alter table public.chat_messages enable row level security;
+drop policy if exists consults_select on public.consults;
+create policy consults_select on public.consults for select to authenticated using (member_uid = auth.uid());
+drop policy if exists consult_targets_select on public.consult_targets;
+create policy consult_targets_select on public.consult_targets for select to authenticated using (trainer_id = auth.uid());
+drop policy if exists chat_rooms_select on public.chat_rooms;
+create policy chat_rooms_select on public.chat_rooms for select to authenticated using (auth.uid() in (trainer_id, member_uid));
+drop policy if exists chat_messages_select on public.chat_messages;
+create policy chat_messages_select on public.chat_messages for select to authenticated using (public.in_room(room_id));
+do $$ declare f text; begin
+  foreach f in array array['find_trainers(text, text, text)', 'open_chat(uuid)', 'send_chat(uuid, text)', 'read_chat(uuid)', 'my_chats()',
+    'send_consult(text, text, text[], text)', 'consult_inbox()', 'consult_quota()', 'my_consults()', 'decide_consult(uuid, boolean)'] loop
+    execute format('revoke all on function public.%s from public, anon', f);
+    execute format('grant execute on function public.%s to authenticated', f);
+  end loop;
+end $$;
