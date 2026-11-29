@@ -824,6 +824,10 @@ const TERMS = {
   interval: { t: "인터벌", d: "아주 힘든 구간과 쉬는 구간을 번갈아 반복하는 훈련이에요." },
   glyco: { t: "해당과정", d: "탄수화물(포도당)을 빠르게 분해해 에너지를 만드는 과정이에요. 고강도 운동에서 많이 써요." },
   reds: { t: "RED-S (상대적 에너지 결핍)", d: "운동량에 비해 너무 적게 먹어 생기는 상태예요. 피로·부상·생리 불순·골밀도 저하로 이어질 수 있어요." },
+  usage: { t: "소진률", d: "개설한 수업 수 중 이미 끝난 수업(노쇼 포함, 취소 제외)의 비율이에요. 20회 중 12회 끝났으면 60%예요." },
+  pace: { t: "소진 속도", d: "최근 4주 동안 끝난 수업 수를 주 단위로 바꾼 값이에요. 개설한 지 4주가 안 됐으면 개설일부터 계산해요. 계획 속도는 7 ÷ 1회당 소진 기한(일)이에요." },
+  finish: { t: "예상 소진일", d: "남은 세션을 다 쓸 것으로 보이는 날이에요. 잡아 둔 수업으로 먼저 채우고, 모자라면 마지막 수업 뒤로 소진 속도대로 이어서 계산해요." },
+  renew: { t: "재등록 예정", d: "예상 소진일과 소진 기한 중 빠른 날이 이번 달이면 ‘이번 달’, 다음 달이면 ‘다음 달’이에요. 세션을 다 썼거나 기한이 지났으면 ‘지금 필요’예요." },
   ketoflu: { t: "키토 플루", d: "키토제닉 식단 초기에 생기는 두통·피로·무기력 같은 증상이에요. 물과 전해질을 챙기면 줄어요." },
 };
 /* 문자열 속 용어 자동 표시: 긴 것부터, 문자열마다 용어당 첫 번째만 */
@@ -2037,6 +2041,106 @@ function pairStats(db, tid, mid) {
   const cur = pk.find((p) => !p.expired && p.canBook > 0) || pk[pk.length - 1] || null;
   return { list: pk, cur, total: sum("total"), used: sum("used"), future: sum("future"), remain: sum("remain"), canBook: sum("canBook") - loose.length, loose: loose.length, expiresOn: cur ? cur.expiresOn : null, expired: cur ? cur.expired : false };
 }
+// 재등록 예상 (저장하지 않음, 2026-11-29): 남은 세션 · 소진 속도 · 예상 소진일 → 재등록 달
+const PACE_DAYS = 28;
+const dayDiff = (a, b) => Math.round((new Date(b + "T00:00") - new Date(a + "T00:00")) / 864e5);
+const monthEnd = (date) => { const x = new Date(date.slice(0, 7) + "-01T00:00"); x.setMonth(x.getMonth() + 1); x.setDate(0); return iso(x); };
+function renewalOf(db, tid, mid, now = new Date()) {
+  const today = iso(now);
+  const st = pairStats(db, tid, mid);
+  if (!st.list.length) return { mid, state: "none", bucket: "none" };
+  const live = st.list.filter((p) => !p.expired && p.remain > 0);
+  const base = live.length ? live : [st.list[st.list.length - 1]];
+  const total = base.reduce((a, p) => a + p.total, 0), used = base.reduce((a, p) => a + p.used, 0), remain = base.reduce((a, p) => a + p.remain, 0);
+  const ids = new Set(base.map((p) => p.id));
+  const lessons = (db.schedules || []).filter((s) => s.trainerId === tid && s.memberId === mid && s.kind === "lesson" && s.status !== "canceled");
+  // 최근 4주 끝난 수업 수 (개설한 지 4주가 안 됐으면 개설일부터, 최소 7일)
+  const first = lessons.filter((s) => ids.has(s.packageId)).reduce((a, s) => (dayOf(s.at) < a ? dayOf(s.at) : a), base.reduce((a, p) => (p.startsOn < a ? p.startsOn : a), today));
+  const from = addDays(today, -PACE_DAYS) > first ? addDays(today, -PACE_DAYS) : first;
+  const span = Math.max(7, dayDiff(from, today));
+  const done = lessons.filter((s) => schEnd(s) <= now && dayOf(s.at) >= from).length;
+  const perDays = (st.cur || base[0]).perDays || 7;
+  const pace = (done / span) * 7, plan = 7 / perDays;
+  const paceTag = !done ? "none" : pace >= plan * 1.15 ? "fast" : pace <= plan * 0.85 ? "slow" : "ok";
+  const deadline = base.reduce((a, p) => (p.expiresOn > a ? p.expiresOn : a), base[0].expiresOn);
+  const out = { mid, total, used, remain, pct: total ? used / total : 0, pace, plan, paceTag, deadline, future: 0 };
+  if (!live.length) return { ...out, state: st.list[st.list.length - 1].remain > 0 ? "expired" : "done", bucket: "now", due: today };
+  // 예상 소진일: 잡아 둔 수업으로 채우고, 모자라면 마지막 수업 뒤로 속도대로
+  const fut = lessons.filter((s) => schEnd(s) > now && ids.has(s.packageId)).sort((a, b) => a.at - b.at);
+  out.future = Math.min(fut.length, remain);
+  let finish;
+  if (fut.length >= remain) finish = dayOf(fut[remain - 1].at);
+  else {
+    const from2 = fut.length ? dayOf(fut[fut.length - 1].at) : today;
+    const perDay = done ? done / span : 1 / perDays;
+    finish = addDays(from2, Math.ceil((remain - fut.length) / perDay));
+  }
+  const due = finish < deadline ? finish : deadline;
+  const leftAtDeadline = finish > deadline ? Math.max(1, Math.round(remain - fut.filter((s) => dayOf(s.at) <= deadline).length - Math.max(0, dayDiff(fut.length ? dayOf(fut[fut.length - 1].at) : today, deadline)) * (done ? done / span : 1 / perDays))) : 0;
+  const end1 = monthEnd(today), end2 = monthEnd(addDays(end1, 1));
+  const bucket = due <= end1 ? "this" : due <= end2 ? "next" : "later";
+  return { ...out, state: "live", finish, due, bucket, leftAtDeadline };
+}
+function useRenewals() {
+  const { db, srv } = useStore();
+  return useMemo(() => {
+    const tid = srv.user.id;
+    return db.members.filter((m) => !m.mine && (m.trainerIds || []).includes(tid)).map((m) => ({ m, ...renewalOf(db, tid, m.id) }));
+  }, [db.members, db.packages, db.schedules]);
+}
+const RB_NAME = { now: "지금 필요", this: "이번 달", next: "다음 달", later: "여유", none: "수업 없음" };
+const PACE_TAG = { fast: "빠름", ok: "알맞음", slow: "느림", none: "최근 수업 없음" };
+const wk = (x) => fmt(x, Math.abs(x - Math.round(x)) < 0.05 ? 0 : 1);
+const dueRank = (r) => (r.bucket === "none" ? "9" : r.bucket === "now" ? "0" : "1" + r.due);
+// 강사 홈: 재등록 예정 요약 (누르면 소진률 화면)
+function RenewHomeCard({ go }) {
+  const list = useRenewals();
+  if (!list.some((r) => r.bucket !== "none")) return null;
+  const n = (b) => list.filter((r) => r.bucket === b).length;
+  return (
+    <Card title="재등록 예정" onClick={() => go("usage")} right={<span className="muted small">소진률 보기 ›</span>}>
+      <div className="kv3" id="renew-home">
+        <div><b>{n("this")}<small>명</small></b><span>이번 달</span></div>
+        <div><b>{n("next")}<small>명</small></b><span>다음 달</span></div>
+        <div><b>{n("now")}<small>명</small></b><span>지금 필요</span></div>
+      </div>
+    </Card>
+  );
+}
+// 강사 전용: 회원별 소진률 · 소진 속도 · 남은 세션 · 재등록 예정
+function UsageTab() {
+  const { openMember } = useStore();
+  const list = useRenewals();
+  const [f, setF] = useState("all");
+  const n = (b) => list.filter((r) => r.bucket === b).length;
+  const shown = list.filter((r) => f === "all" || r.bucket === f).sort((a, b) => dueRank(a).localeCompare(dueRank(b)) || (a.m.name || "").localeCompare(b.m.name || "", "ko"));
+  const tile = (b, label) => <button type="button" className={"utile" + (f === b ? " on" : "")} data-f={b} aria-pressed={f === b} onClick={() => setF(f === b ? "all" : b)}><b>{n(b)}<small>명</small></b><span>{label}</span></button>;
+  return (
+    <Card title={`회원 소진률 · ${list.length}명`} right={<Term k="renew">재등록 예정</Term>}>
+      <p className="small muted ulabel">재등록 예정 인원</p>
+      <div className="kv3 utiles" id="usage-tiles">{tile("this", "이번 달")}{tile("next", "다음 달")}{tile("now", "지금 필요")}</div>
+      <p className="small muted" id="usage-filter">{f === "all" ? <>숫자를 누르면 그 회원만 보여요. 계산 방법: <Term k="usage">소진률</Term> · <Term k="pace">소진 속도</Term> · <Term k="finish">예상 소진일</Term></> : <>{RB_NAME[f]} {n(f)}명만 보는 중 · <button type="button" className="linkbtn" id="usage-all" onClick={() => setF("all")}>전체 보기</button></>}</p>
+      {!list.length && <p className="small muted">아직 연결된 회원이 없어요.</p>}
+      {list.length > 0 && !shown.length && <p className="small muted">해당하는 회원이 없어요.</p>}
+      <ul className="ulist" id="usage-list">{shown.map((r) => (
+        <li key={r.mid} data-member={r.m.name} data-bucket={r.bucket}>
+          <button type="button" className="urow" onClick={() => openMember(r.mid)} aria-label={(r.m.name || "회원") + " 회원 화면 열기"}>
+            <span className="uhead"><b className="uname">{r.m.name || "(이름 없음)"}</b><span className="pill">{GOALS[r.m.goal]?.name || "목표 없음"}</span><span className={"pill ub-" + r.bucket}>{RB_NAME[r.bucket]}</span></span>
+            {r.bucket === "none" ? <span className="ufacts small muted"><span className="nw">개설한 수업이 없어요</span><span className="nw">회원 화면에서 새 수업 개설</span></span> : <>
+              <Bar pct={r.pct} />
+              <span className="ufacts small"><span className="nw" data-k="used">소진 {r.used}/{r.total}회 ({Math.round(r.pct * 100)}%)</span><span className="nw" data-k="remain">남은 세션 <b className="gold">{r.remain}</b>회{r.future ? ` (잡은 수업 ${r.future})` : ""}</span></span>
+              <span className="ufacts small muted"><span className="nw" data-k="pace">속도 주 {wk(r.pace)}회 · 계획 주 {wk(r.plan)}회</span><span className={"nw up-" + r.paceTag}>{PACE_TAG[r.paceTag]}</span></span>
+              <span className="ufacts small muted">{r.state === "live" ? <><span className="nw" data-k="finish">예상 소진 {mdText(r.finish)} ({wdOf(r.finish)})</span><span className="nw">기한 {mdText(r.deadline)}</span></>
+                : <span className="nw" data-k="finish">{r.state === "done" ? "세션을 다 썼어요" : `기한 ${mdText(r.deadline)} 지남 · ${r.remain}회 남김`}</span>}</span>
+              {r.leftAtDeadline > 0 && <span className="small warn ublock">기한 {mdText(r.deadline)}까지 {r.leftAtDeadline}회 남을 예정</span>}
+            </>}
+          </button>
+        </li>))}
+      </ul>
+    </Card>
+  );
+}
+
 // 과제 도장: 기한 안 제출 / 기한 뒤 제출 / 기한이 지나도 안 함
 function asStamp(a) {
   if (a.doneAt) return dayOf(a.doneAt) <= a.dueOn ? "ok" : "late";
@@ -2871,8 +2975,8 @@ const TABS_TRAINER = [["home", "홈"], ["schedule", "일정"], ["member", "회�
 const TABS_MEMBER = [["home", "홈"], ["schedule", "일정"], ["workout", "운동"], ["nutrition", "영양"], ["stats", "분석"], ["member", "내 정보"]];
 const MASTER_TAB = ["master", "마스터"];
 // 한 탭 안에서 위쪽 버튼으로 나눠 보는 화면 (아래 탭 수 줄이기)
-const SUBTABS = { schedule: [["schedule", "캘린더"], ["assign", "과제"]], member: [["member", "내 정보"], ["trainers", "내 강사"]] };
-const PARENT = { assign: "schedule", trainers: "member" };
+const SUBTABS = { schedule: [["schedule", "캘린더"], ["assign", "과제"]], member: [["member", "내 정보"], ["trainers", "내 강사"]], memberT: [["member", "회원"], ["usage", "소진률"]] };
+const PARENT = { assign: "schedule", trainers: "member", usage: "member" };
 const ANA = [["heart", "심박"], ["recovery", "회복"]];
 const ICONS = {
   home: "M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z",
@@ -3072,10 +3176,10 @@ function App() {
   };
   const ctx = { db, setDB, update, srv, toast, sync, favs, toggleFav, openMember: (id) => { update((x) => { x.activeId = id; }); go("member"); }, openAdd: () => setAdding(true), staff: srv ? staff : [], openRefs: (ids) => setRefs({ ids }) };
   const tabs = mode !== "server" ? TABS_LOCAL : role === "member" ? TABS_MEMBER : srv.master ? [...TABS_TRAINER, MASTER_TAB] : TABS_TRAINER;
-  const subOk = (k) => PARENT[k] && tabs.some(([t]) => t === PARENT[k]) && (k !== "trainers" || role === "member");
+  const subOk = (k) => PARENT[k] && tabs.some(([t]) => t === PARENT[k]) && (k !== "trainers" || role === "member") && (k !== "usage" || (mode === "server" && role === "trainer"));
   const cur = tabs.some(([k]) => k === tab) || subOk(tab) ? tab : "home";
   const navOn = PARENT[cur] && subOk(cur) ? PARENT[cur] : cur;
-  const subSeg = (parent) => <Seg value={cur} options={SUBTABS[parent]} onChange={(k) => go(k, "list")} />;
+  const subSeg = (parent) => <Seg value={cur} options={SUBTABS[parent === "member" && role !== "member" ? "memberT" : parent]} onChange={(k) => go(k, "list")} />;
   const unread = notes.filter((n) => !n.read).length;
   const locked = !!srv && role === "trainer" && !srv.master && !subState(profile.sub_until).on;
   const quota = srv && role === "trainer" && !srv.master ? quotaOf(db, userId, profile.plan, false) : null;
@@ -3105,10 +3209,12 @@ function App() {
     if (srv) {
       if (cur === "schedule" || cur === "assign") return <div className="stack" id="sub-schedule">{subSeg("schedule")}{cur === "assign" ? <AssignTab /> : <ScheduleTab />}</div>;
       if (cur === "trainers") return <div className="stack" id="sub-member">{subSeg("member")}<TrainersTab /></div>;
+      if (cur === "usage") return <div className="stack" id="sub-member">{subSeg("member")}<UsageTab /></div>;
       if (cur === "master") return <MasterTab />;
     }
     if (!d) {
       if (role === "member") return <div className="stack">{cur === "home" && <TodayCard go={go} />}{cur === "member" && subSeg("member")}<MemberStart /></div>;
+      if (srv && cur === "member") return <div className="stack" id="sub-member">{subSeg("member")}<Card title="회원이 없습니다" right={<button className="btn small" aria-label="회원 추가" onClick={() => setAdding(true)}>+ 회원 추가</button>}><p className="muted">+ 회원 추가 버튼으로 회원을 등록하세요. 등록하면 초대 코드가 생기고, 회원이 그 코드를 넣으면 앱에서 연결돼요.</p></Card></div>;
       return <div className="stack">{srv && cur === "home" && <TodayCard go={go} />}<Card title="회원이 없습니다" right={<button className="btn small" aria-label="회원 추가" onClick={() => setAdding(true)}>+ 회원 추가</button>}><p className="muted">+ 회원 추가 버튼으로 회원을 등록하세요.{role === "trainer" ? " 등록하면 초대 코드가 생기고, 회원이 그 코드를 넣으면 앱에서 연결돼요." : ""}</p></Card></div>;
     }
     const multi = role !== "member" || db.members.length > 1;
@@ -3116,15 +3222,16 @@ function App() {
     switch (cur) {
       case "member": {
         const hasList = role !== "member" || db.members.length > 1;
-        if (hasList && mview === "list") return <MemberListView onPick={(id) => { const nm = db.members.find((m) => m.id === id)?.name || "회원"; update((x) => { x.activeId = id; }); alertMsg(`${nm} 회원을 선택했어요. 다른 탭도 이 회원 기준으로 바뀌어요.`); }} onEdit={(id) => { update((x) => { x.activeId = id; }); go("member"); }} onAdd={role !== "member" ? () => setAdding(true) : null} />;
+        const segT = srv && role !== "member" ? subSeg("member") : null;
+        if (hasList && mview === "list") return <div className="stack" id="sub-member">{segT}<MemberListView onPick={(id) => { const nm = db.members.find((m) => m.id === id)?.name || "회원"; update((x) => { x.activeId = id; }); alertMsg(`${nm} 회원을 선택했어요. 다른 탭도 이 회원 기준으로 바뀌어요.`); }} onEdit={(id) => { update((x) => { x.activeId = id; }); go("member"); }} onAdd={role !== "member" ? () => setAdding(true) : null} /></div>;
         const mt = <MemberTab key={d.m.id} d={d} onBack={hasList ? () => go("member", "list") : null} />;
-        return role === "member" ? <div className="stack" id="sub-member">{subSeg("member")}{mt}</div> : mt;
+        return role === "member" || segT ? <div className="stack" id="sub-member">{subSeg("member")}{mt}</div> : mt;
       }
       case "workout": return <>{curBar}<WorkoutTab key={d.m.id} d={d} sub={sub} setSub={setSub} /></>;
       case "nutrition": return <>{curBar}<NutritionTab d={d} go={go} /></>;
       case "stats": return <div className="stack">{curBar}<Seg value={ana} options={ANA} onChange={setAna} />
         {ana === "recovery" ? <RecoveryTab d={d} /> : <HeartTab key={d.m.id} d={d} go={go} />}</div>;
-      default: return <div className="stack">{srv && <TodayCard go={go} />}<Home d={d} go={go} /></div>;
+      default: return <div className="stack">{srv && <TodayCard go={go} />}{srv && role === "trainer" && <RenewHomeCard go={go} />}<Home d={d} go={go} /></div>;
     }
   };
   const dot = mode === "local" ? "" : sync.state === "error" ? " bad" : sync.state === "saving" || sync.state === "loading" ? " busy" : " ok";

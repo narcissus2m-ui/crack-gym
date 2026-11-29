@@ -65,7 +65,7 @@ async function refresh(p) {
   await p.click('button[aria-label="계정과 저장 상태"]');
   await p.click("text=서버에서 새로고침"); await wait(700); await p.click(".sheet >> text=닫기"); await wait(300);
 }
-const SUB = { assign: ["schedule", "과제"], trainers: ["member", "내 강사"] };
+const SUB = { assign: ["schedule", "과제"], trainers: ["member", "내 강사"], usage: ["member", "소진률"] };
 const tab = async (p, k) => {
   if (SUB[k]) { await p.click(`nav [data-tab=${SUB[k][0]}]`); await wait(250); await p.click(`#sub-${SUB[k][0]} > .seg button:has-text("${SUB[k][1]}")`); }
   else await p.click(`nav [data-tab=${k}]`);
@@ -190,8 +190,8 @@ async function overflowCheck(p, tag) {
   ok((await T.$$("#bulk-list li")).length === 3, "날짜 → 시간 반복으로 3개 담음");
   await shot(T, "t-bulk");
   await T.click("#bulk-go"); await wait(900);
-  if ((await count(`schedules where member_id='${mid}' and starts_at >= '${ym}-01'`)) !== 3) { await shot(T, "dbg-bulk"); console.log("toast:", await T.textContent(".toast").catch(() => "-"), await T.textContent("#bulk").catch(() => "-")); }
-  ok((await count(`schedules where member_id='${mid}' and starts_at >= '${ym}-01'`)) === 3, "한꺼번에 등록 (3개)");
+  if ((await count(`schedules where member_id='${mid}' and starts_at in ('${at(ym + "-01", "19:00")}', '${at(ym + "-08", "19:00")}', '${at(ym + "-11", "19:00")}')`)) !== 3) { await shot(T, "dbg-bulk"); console.log("toast:", await T.textContent(".toast").catch(() => "-"), await T.textContent("#bulk").catch(() => "-")); }
+  ok((await count(`schedules where member_id='${mid}' and starts_at in ('${at(ym + "-01", "19:00")}', '${at(ym + "-08", "19:00")}', '${at(ym + "-11", "19:00")}')`)) === 3, "한꺼번에 등록 (3개)");
 
   // 지난 수업 (어제) → 소진 확인
   await q1("insert into schedules(id, trainer_id, member_id, kind, starts_at, minutes) values ('past1', $1, $2, 'lesson', $3, 50)", [tid, mid, at(yday, "09:00")]);
@@ -201,6 +201,34 @@ async function overflowCheck(p, tag) {
   await T.waitForSelector("#pkg-sum");
   const kv = await T.$$eval("#pkg-sum b", (b) => b.map((x) => x.textContent));
   ok(kv[0] === "9" && kv[1] === "4", "지난 수업 1회 소진 (남은 9 · 예정 4), 보강은 소진 안 됨");
+
+  // ── 소진률 탭 (강사 전용): 소진률 · 속도 · 남은 세션 · 재등록 예정 달
+  ok((await T.$$eval("#sub-member > .seg button", (b) => b.map((x) => x.textContent))).join() === "회원,소진률", "강사 회원 탭 위에 [회원 | 소진률]");
+  await tab(T, "usage"); await T.waitForSelector('#usage-list [data-member="박회원"]');
+  const urow = async () => T.$eval('#usage-list [data-member="박회원"]', (li) => ({ b: li.dataset.bucket, t: li.textContent }));
+  let u = await urow();
+  ok(u.t.includes("소진 1/10회 (10%)") && u.t.includes("남은 세션 9회") && u.t.includes("잡은 수업 4"), "소진률 1/10 · 남은 세션 9 · 잡아 둔 수업 4");
+  ok(u.t.includes("속도 주 1회 · 계획 주 1회") && u.t.includes("알맞음"), "소진 속도 = 최근 끝난 수업 ÷ 주, 계획 = 7 ÷ 1회당 기한");
+  ok(u.t.includes("다이어트") || u.t.includes("유지") || /린매스업|벌크업|지구력/.test(u.t), "회원 목표(운동 목적) 표시");
+  const pkgId = (await q1("select id, expires_on from packages where member_id=$1", [mid]))[0];
+  const bucketOf = (d) => (d.slice(0, 7) === today.slice(0, 7) ? "this" : d.slice(0, 7) === iso(new Date(new Date(today + "T00:00").setMonth(new Date(today + "T00:00").getMonth() + 1, 1))).slice(0, 7) ? "next" : "later");
+  // 기한을 사흘 뒤로 줄이면 → 기한이 재등록 날짜, 남는 세션 경고
+  await q1("update packages set expires_on = $2 where id=$1", [pkgId.id, addD(3)]); await refresh(T); await tab(T, "usage");
+  u = await urow();
+  ok(u.b === bucketOf(addD(3)), `기한이 먼저 오면 기한 달로 재등록 예정 (${u.b})`);
+  ok(await T.$('#usage-list [data-member="박회원"] .warn'), "기한 안에 못 쓸 세션이 남으면 경고");
+  await T.click(`#usage-tiles [data-f="${u.b === "later" ? "this" : u.b}"]`); await wait(200);
+  ok(u.b === "later" ? !(await T.$('#usage-list [data-member="박회원"]')) : !!(await T.$('#usage-list [data-member="박회원"]')), "타일 누르면 그 달 회원만");
+  await overflowCheck(T, "440px 소진률"); await shot(T, "t-usage");
+  await T.setViewportSize({ width: 320, height: 640 }); await wait(200); await overflowCheck(T, "320px 소진률"); await shot(T, "t-usage-320"); await T.setViewportSize({ width: 440, height: 956 });
+  // 세션을 다 쓰면 → 지금 필요
+  await q1("update packages set total = 1 where id=$1", [pkgId.id]); await refresh(T); await tab(T, "usage");
+  u = await urow();
+  ok(u.b === "now" && u.t.includes("지금 필요"), "세션을 다 쓰면 '지금 필요'");
+  await tab(T, "home"); await T.waitForSelector("#renew-home");
+  ok((await T.$$eval("#renew-home b", (b) => b.map((x) => x.textContent)))[2] === "1명", "강사 홈 재등록 예정: 지금 필요 1명");
+  await T.click("#renew-home"); await T.waitForSelector("#usage-list"); ok(true, "홈 재등록 카드 → 소진률 화면");
+  await q1("update packages set total = 10, expires_on = $2 where id=$1", [pkgId.id, pkgId.expires_on]); await refresh(T);
 
   // ── 회원 가입 → 초대 코드 연결
   const M = await open(browser, "member");
@@ -213,6 +241,7 @@ async function overflowCheck(p, tag) {
   ok((await q1("select user_id from members where id=$1", [mid]))[0].user_id === muid, "초대 코드로 강사와 연결");
   ok((await count(`notifications where user_id='${tid}' and kind='link'`)) === 1, "강사에게 연결 알림");
   await tab(M, "trainers"); await M.waitForSelector('[data-trainer="김코치"]');
+  ok(!(await M.$$eval("#sub-member > .seg button", (b) => b.map((x) => x.textContent))).includes("소진률") && !(await M.$("#usage-list")) && !(await M.$("#renew-home")), "회원 계정에는 소진률 화면·재등록 카드 없음");
   ok((await M.textContent('[data-trainer="김코치"]')).includes("남은 세션 9회"), "회원 강사 탭: 연결된 강사 목록 + 남은 세션");
 
   // 강사 프로필 작성 → 회원에게 보임
@@ -379,7 +408,7 @@ async function overflowCheck(p, tag) {
   await shot(M, "m-account"); await M.click(".sheet >> text=닫기");
 
   // ── 화면 검사: 440px(아이폰 17 Pro Max) · 320px, 강사·회원·마스터
-  const views = [["T", T, ["home", "schedule", "assign", "member", "workout", "nutrition", "stats"]], ["M", M, ["home", "schedule", "assign", "trainers", "workout", "nutrition", "stats", "member"]], ["MS", T2, ["master", "schedule"]]];
+  const views = [["T", T, ["home", "schedule", "assign", "member", "usage", "workout", "nutrition", "stats"]], ["M", M, ["home", "schedule", "assign", "trainers", "workout", "nutrition", "stats", "member"]], ["MS", T2, ["master", "schedule"]]];
   for (const w of [440, 320]) {
     for (const [tag, p, tabs] of views) {
       await p.setViewportSize({ width: w, height: w === 440 ? 956 : 640 });

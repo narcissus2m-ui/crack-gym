@@ -167,9 +167,29 @@ G = [
    "전력 질주나 무거운 세트처럼 짧고 강한 운동에서 많이 써요. 그래서 탄수화물을 크게 줄이는 키토제닉 초기에는 이런 고강도 운동 수행이 떨어질 수 있어요."],
   "영양 탭 키토제닉 주의사항"),
 ]),
+("수업 · 재등록 (강사)", [
+ ("usage","소진률","개설한 수업 중 쓴 비율",
+  ["회원에게 개설한 수업 수 중 <b>이미 끝난 수업</b>의 비율이에요. 노쇼도 끝난 수업으로 세고, 취소한 수업은 세지 않아요.",
+   "예: 20회를 개설했고 12회가 끝났으면 소진률 60%, 남은 세션 8회예요. 잡아 둔 앞으로의 수업은 남은 세션에 들어 있어요."],
+  "강사 회원 탭 › 소진률"),
+ ("pace","소진 속도","주당 끝난 수업 수",
+  ["최근 4주 동안 끝난 수업 수를 <b>일주일에 몇 회</b>로 바꾼 값이에요. 개설한 지 4주가 안 됐으면 첫 수업(또는 개설일)부터 계산해요.",
+   "<b>계획 속도</b>는 수업을 개설할 때 정한 1회당 소진 기한으로 계산해요. 7 ÷ 1회당 기한(일)이라서 3.5일이면 주 2회예요.",
+   "실제 속도가 계획보다 15% 넘게 빠르면 ‘빠름’, 15% 넘게 느리면 ‘느림’, 그 사이면 ‘알맞음’으로 보여요."],
+  "강사 회원 탭 › 소진률"),
+ ("finish","예상 소진일","남은 세션을 다 쓸 것으로 보이는 날",
+  ["이미 잡아 둔 수업이 남은 세션을 다 채우면 그 마지막 수업 날짜예요.",
+   "모자라면 마지막으로 잡힌 수업 뒤로 <b>소진 속도대로</b> 이어서 계산해요. 최근 끝난 수업이 없으면 계획 속도로 계산해요.",
+   "소진 기한보다 늦으면 ‘기한까지 N회 남을 예정’ 경고가 떠요. 연장하거나 수업을 더 잡아 주세요."],
+  "강사 회원 탭 › 소진률"),
+ ("renew","재등록 예정","이번 달 · 다음 달 · 지금 필요",
+  ["예상 소진일과 소진 기한 중 <b>빠른 날</b>이 이번 달이면 ‘이번 달’, 다음 달이면 ‘다음 달’ 재등록 예정이에요. 그보다 뒤면 ‘여유’예요.",
+   "세션을 다 썼거나 기한이 지났으면 ‘지금 필요’예요. 새 수업을 개설하면 다시 계산돼요. 강사 홈의 재등록 예정 카드에도 같은 숫자가 나와요."],
+  "강사 홈 › 재등록 예정, 강사 회원 탭 › 소진률"),
+]),
 ]
 keys=[e[0] for g in G for e in g[1]]
-need="rir rpe 1rm rm rmf volume hyper joint inbody smm bf lbm bmi ffmi ace bmr tdee act mifflin katch macro keto carni ea reds hrmax rhr hrr karvonen tanaka zone bpm vo2 lt mito interval glyco ketoflu".split()
+need="rir rpe 1rm rm rmf volume hyper joint inbody smm bf lbm bmi ffmi ace bmr tdee act mifflin katch macro keto carni ea reds hrmax rhr hrr karvonen tanaka zone bpm vo2 lt mito interval glyco ketoflu usage pace finish renew".split()
 assert sorted(keys)==sorted(need),(set(need)-set(keys),set(keys)-set(need))
 toc=''.join(f'<li><a href="#g{i}">{n}</a></li>' for i,(n,_) in enumerate(G))
 body=''
