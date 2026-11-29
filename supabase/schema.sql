@@ -789,6 +789,268 @@ create policy session_media_delete on storage.objects for delete to authenticate
     select 1 from public.exercises e where e.id = (storage.foldername(name))[2] and e.created_by is distinct from auth.uid())))
     or ((storage.foldername(name))[1] <> 'lib' and public.can_access_member((storage.foldername(name))[1]))));
 
--- ───────── 12. 마스터 지정 (한 번만, 직접 실행) ─────────
+-- ───────── 12. 강사 구독 결제 (토스페이먼츠 자동결제, 2026-11-29) ─────────
+-- 흐름: 강사가 카드 등록 → Edge Function(billing)이 빌링키 발급·첫 결제 → 매일 09시(KST) 정기 결제.
+-- 결제·만료일·등급 변경은 서버 함수만 할 수 있고(service_role 전용), 앱은 상태를 읽기만 해요.
+-- 주기: 결제일부터 한 달(예: 11.29 ~ 12.28), 다음 결제는 12.29 아침. profiles.sub_until은 결제일 당일까지 열어 두려고 paid_until + 1.
+-- 결제 실패: 3일 동안 하루 한 번 다시 시도(sub_until을 하루씩 연장), 세 번 다 실패하면 기존 잠금(is_active_trainer)으로 막힘.
+create table if not exists public.subscriptions (
+  trainer_id uuid primary key references public.profiles(id) on delete cascade,
+  customer_key text not null unique default ('cg_' || replace(gen_random_uuid()::text, '-', '')),  -- 토스 고객 키 (추측 불가 값)
+  card text,                                  -- 화면 표시용: "신한 · 123*"
+  auto_renew boolean not null default false,  -- 자동 결제 켜짐
+  next_plan text check (next_plan in ('basic', 'standard', 'pro')),  -- 다음 결제일부터 바뀔 등급 (내리기)
+  period_start date, paid_until date,         -- 지금 결제된 기간
+  fail_count int not null default 0, last_error text,
+  updated_at timestamptz not null default now()
+);
+create table if not exists public.billing_keys (   -- 빌링키: 앱에서는 절대 못 읽음
+  trainer_id uuid primary key references public.profiles(id) on delete cascade,
+  billing_key text not null,
+  created_at timestamptz not null default now()
+);
+create table if not exists public.payments (
+  id bigserial primary key,
+  trainer_id uuid not null references public.profiles(id) on delete cascade,
+  order_id text not null unique,
+  kind text not null check (kind in ('first', 'renew', 'upgrade')),
+  plan text not null, amount int not null,
+  period_start date, period_end date,
+  status text not null default 'pending' check (status in ('pending', 'done', 'failed', 'canceled')),
+  payment_key text, receipt_url text, message text,
+  created_at timestamptz not null default now(), done_at timestamptz
+);
+create index if not exists payments_trainer_idx on public.payments(trainer_id, id desc);
+-- 같은 기간을 두 번 결제하지 않게 (동시에 두 번 눌러도)
+create unique index if not exists payments_once on public.payments(trainer_id, period_start) where kind in ('first', 'renew') and status in ('pending', 'done');
+create table if not exists public.billing_secrets (k text primary key, v text not null);  -- 정기 결제 호출 확인용 키
+insert into public.billing_secrets (k, v) values ('cron_key', encode(gen_random_bytes(24), 'hex')) on conflict (k) do nothing;
+
+alter table public.subscriptions enable row level security;
+alter table public.billing_keys enable row level security;
+alter table public.payments enable row level security;
+alter table public.billing_secrets enable row level security;
+drop policy if exists subscriptions_select on public.subscriptions;
+create policy subscriptions_select on public.subscriptions for select to authenticated using (trainer_id = auth.uid() or public.is_master());
+drop policy if exists payments_select on public.payments;
+create policy payments_select on public.payments for select to authenticated using (trainer_id = auth.uid() or public.is_master());
+revoke all on public.billing_keys, public.billing_secrets from anon, authenticated;
+revoke insert, update, delete on public.subscriptions, public.payments from anon, authenticated;
+
+create or replace function public.kst_today() returns date language sql stable as $$ select (now() at time zone 'Asia/Seoul')::date $$;
+create or replace function public.plan_price(p text) returns int language sql immutable as $$
+  select case p when 'basic' then 9000 when 'standard' then 15000 when 'pro' then 23800 end;
+$$;
+create or replace function public.plan_name(p text) returns text language sql immutable as $$
+  select case p when 'basic' then '베이직' when 'standard' then '스탠다드' when 'pro' then '프로' else '' end;
+$$;
+-- 한 달 기간의 마지막 날 (11.29 시작 → 12.28)
+create or replace function public.period_end_of(s date) returns date language sql immutable as $$ select ((s + interval '1 month')::date - 1) $$;
+
+-- 강사: 토스 고객 키 (처음 부르면 만들어짐)
+create or replace function public.billing_customer() returns text
+language plpgsql security definer set search_path = public as $$
+declare me public.profiles; k text;
+begin
+  select * into me from public.profiles where id = auth.uid();
+  if me.id is null or me.role <> 'trainer' or me.is_master then raise exception 'not_billable'; end if;
+  insert into public.subscriptions (trainer_id) values (me.id) on conflict (trainer_id) do nothing;
+  select customer_key into k from public.subscriptions where trainer_id = me.id;
+  return k;
+end $$;
+
+-- 등급 올리기 차액: (새 요금 - 지금 요금) × 남은 날 / 기간 날수, 10원 단위 버림, 100원 미만이면 0(바로 바꿔 줌)
+create or replace function public.billing_upgrade_amount(uid uuid, p text) returns int
+language plpgsql stable security definer set search_path = public as $$
+declare pr public.profiles; s public.subscriptions; amt int;
+begin
+  select * into pr from public.profiles where id = uid;
+  select * into s from public.subscriptions where trainer_id = uid;
+  if s.paid_until is null or s.paid_until < public.kst_today() or s.period_start is null then raise exception 'not_paid'; end if;
+  if public.plan_price(p) is null or public.plan_price(p) <= coalesce(public.plan_price(pr.plan), 0) then raise exception 'not_upgrade'; end if;
+  amt := floor((public.plan_price(p) - coalesce(public.plan_price(pr.plan), 0))::numeric * (s.paid_until - public.kst_today() + 1) / (s.paid_until - s.period_start + 1) / 10) * 10;
+  return case when amt < 100 then 0 else amt end;
+end $$;
+create or replace function public.billing_quote(p_plan text) returns int
+language sql stable security definer set search_path = public as $$ select public.billing_upgrade_amount(auth.uid(), p_plan) $$;
+
+-- 강사: 자동 결제 끄기(해지) · 다시 켜기. 해지해도 결제된 기간 끝까지 사용
+create or replace function public.billing_set_auto(p_on boolean) returns void
+language plpgsql security definer set search_path = public as $$
+declare s public.subscriptions;
+begin
+  select * into s from public.subscriptions where trainer_id = auth.uid();
+  if s.trainer_id is null then raise exception 'no_card'; end if;
+  if p_on and not exists (select 1 from public.billing_keys where trainer_id = s.trainer_id) then raise exception 'no_card'; end if;
+  if p_on and (s.paid_until is null or s.paid_until < public.kst_today()) then raise exception 'not_paid'; end if;
+  update public.subscriptions set auto_renew = p_on, next_plan = case when p_on then next_plan else null end, updated_at = now() where trainer_id = s.trainer_id;
+  if s.paid_until is not null and s.fail_count = 0 then
+    perform set_config('app.admin', '1', true);
+    update public.profiles set sub_until = s.paid_until + case when p_on then 1 else 0 end where id = s.trainer_id and sub_until >= s.paid_until;
+  end if;
+end $$;
+
+-- 강사: 등급 내리기 예약 (다음 결제일부터). 지금 등급을 고르면 예약 취소
+create or replace function public.billing_set_next_plan(p_plan text) returns void
+language plpgsql security definer set search_path = public as $$
+declare pr public.profiles; s public.subscriptions;
+begin
+  select * into pr from public.profiles where id = auth.uid();
+  select * into s from public.subscriptions where trainer_id = auth.uid();
+  if s.paid_until is null or s.paid_until < public.kst_today() or not s.auto_renew then raise exception 'not_paid'; end if;
+  if public.plan_price(p_plan) is null then raise exception 'bad_plan'; end if;
+  if public.plan_price(p_plan) > coalesce(public.plan_price(pr.plan), 0) then raise exception 'use_upgrade'; end if;
+  update public.subscriptions set next_plan = case when p_plan = pr.plan then null else p_plan end, updated_at = now() where trainer_id = s.trainer_id;
+end $$;
+
+-- ↓ 여기부터는 Edge Function(service_role)만 부름
+create or replace function public.billing_cron_ok(k text) returns boolean
+language sql stable security definer set search_path = public as $$ select exists (select 1 from public.billing_secrets where billing_secrets.k = 'cron_key' and v = billing_cron_ok.k) $$;
+
+create or replace function public.billing_save_key(uid uuid, ckey text, bkey text, p_card text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not exists (select 1 from public.subscriptions where trainer_id = uid and customer_key = ckey) then raise exception 'customer_mismatch'; end if;
+  insert into public.billing_keys (trainer_id, billing_key) values (uid, bkey)
+    on conflict (trainer_id) do update set billing_key = excluded.billing_key, created_at = now();
+  update public.subscriptions set card = p_card, updated_at = now() where trainer_id = uid;
+end $$;
+
+-- 결제 주문 만들기. kind: auto(카드 등록 직후·다시 구독: 첫 결제 또는 밀린 결제) / first / renew / upgrade
+-- 결과: {none} 결제할 것 없음, {free} 바로 바뀜, 또는 주문 {order_id, amount, order_name, customer_key, billing_key}
+create or replace function public.billing_start(uid uuid, kind text, p_plan text default null) returns json
+language plpgsql security definer set search_path = public as $$
+declare pr public.profiles; s public.subscriptions; bk text; k text := kind; p text; ps date; pe date; amt int; oid text; today date := public.kst_today();
+begin
+  select * into pr from public.profiles where id = uid;
+  if pr.id is null or pr.role <> 'trainer' or pr.is_master then raise exception 'not_billable'; end if;
+  select * into s from public.subscriptions where trainer_id = uid;
+  select billing_key into bk from public.billing_keys where trainer_id = uid;
+  if bk is null then raise exception 'no_card'; end if;
+  -- 오래 걸린 주문(10분 넘게 확인 안 됨)은 Edge Function이 토스에 물어본 뒤 정리
+  if k = 'auto' then
+    if s.paid_until is not null and s.paid_until >= today and s.fail_count = 0 then return json_build_object('none', true); end if;
+    k := case when s.paid_until is not null and s.auto_renew and s.fail_count between 1 and 2 and s.paid_until >= today - 3 then 'renew' else 'first' end;
+  end if;
+  if k = 'first' then
+    p := coalesce(p_plan, pr.plan, 'standard');
+    if s.paid_until is not null and s.paid_until >= today and s.fail_count = 0 then raise exception 'already_paid'; end if;
+    ps := today; pe := public.period_end_of(today); amt := public.plan_price(p);
+  elsif k = 'renew' then
+    p := coalesce(s.next_plan, pr.plan, 'standard');
+    if s.paid_until is null or s.paid_until >= today then raise exception 'not_due'; end if;
+    ps := s.paid_until + 1; pe := public.period_end_of(ps); amt := public.plan_price(p);
+  elsif k = 'upgrade' then
+    p := p_plan; amt := public.billing_upgrade_amount(uid, p); ps := today; pe := s.paid_until;
+    if amt = 0 then
+      perform set_config('app.admin', '1', true);
+      update public.profiles set plan = p where id = uid;
+      update public.subscriptions set next_plan = null, updated_at = now() where trainer_id = uid;
+      return json_build_object('free', true);
+    end if;
+  else raise exception 'bad_kind'; end if;
+  if amt is null then raise exception 'bad_plan'; end if;
+  oid := 'cg' || to_char(now() at time zone 'Asia/Seoul', 'YYMMDD') || '_' || substr(md5(gen_random_uuid()::text), 1, 18);
+  begin
+    insert into public.payments (trainer_id, order_id, kind, plan, amount, period_start, period_end) values (uid, oid, k, p, amt, ps, pe);
+  exception when unique_violation then raise exception 'busy'; end;
+  return json_build_object('order_id', oid, 'amount', amt, 'customer_key', s.customer_key, 'billing_key', bk, 'kind', k,
+    'order_name', 'Crack GYM 강사 구독 · ' || public.plan_name(p) || case when k = 'upgrade' then ' 등급 올리기 차액' else ' 1개월' end);
+end $$;
+
+-- 결제 결과 반영 (같은 주문을 두 번 보내도 한 번만)
+create or replace function public.billing_finish(p_order text, p_ok boolean, p_key text default null, p_receipt text default null, p_msg text default null) returns json
+language plpgsql security definer set search_path = public as $$
+declare o public.payments; s public.subscriptions; n int;
+begin
+  select * into o from public.payments where order_id = p_order for update;
+  if o.id is null then raise exception 'no_order'; end if;
+  if o.status <> 'pending' then return json_build_object('ok', o.status = 'done', 'again', true); end if;
+  perform set_config('app.admin', '1', true);
+  update public.payments set status = case when p_ok then 'done' else 'failed' end, payment_key = p_key, receipt_url = p_receipt, message = p_msg, done_at = now() where id = o.id;
+  if p_ok then
+    if o.kind in ('first', 'renew') then
+      update public.subscriptions set period_start = o.period_start, paid_until = o.period_end, auto_renew = true, fail_count = 0, last_error = null,
+        next_plan = null, updated_at = now() where trainer_id = o.trainer_id;
+      update public.profiles set plan = o.plan, sub_until = greatest(coalesce(sub_until, o.period_end + 1), o.period_end + 1) where id = o.trainer_id;
+      if o.kind = 'renew' then perform public.notify_user(o.trainer_id, 'billing', '구독 결제 완료', public.plan_name(o.plan) || ' 등급 ' || to_char(o.amount, 'FM999,999') || '원이 결제됐어요. ' || to_char(o.period_end, 'FMMM.FMDD') || '까지 이용해요.', o.order_id); end if;
+    else
+      update public.profiles set plan = o.plan where id = o.trainer_id;
+      update public.subscriptions set next_plan = null, updated_at = now() where trainer_id = o.trainer_id;
+    end if;
+  elsif o.kind = 'renew' then
+    update public.subscriptions set fail_count = fail_count + 1, last_error = p_msg, updated_at = now() where trainer_id = o.trainer_id returning * into s;
+    n := least(s.fail_count, 2);
+    update public.profiles set sub_until = greatest(coalesce(sub_until, s.paid_until), s.paid_until + 1 + n) where id = o.trainer_id;
+    perform public.notify_user(o.trainer_id, 'billing', '구독 결제 실패',
+      case when s.fail_count >= 3 then '결제가 세 번 안 돼서 구독이 멈췄어요. 사람 아이콘 › 내 구독에서 카드를 바꿔 주세요.'
+        else '결제가 안 됐어요' || coalesce(' (' || p_msg || ')', '') || '. 내일 다시 시도해요. 사람 아이콘 › 내 구독에서 카드를 바꿀 수 있어요.' end, o.order_id);
+  end if;
+  return json_build_object('ok', p_ok);
+end $$;
+
+-- 오늘 정기 결제할 강사: 자동 결제 켜짐, 결제 기간 끝남, 실패 3번 미만, 오늘 이미 실패한 적 없음
+create or replace function public.billing_due() returns setof uuid
+language sql stable security definer set search_path = public as $$
+  select s.trainer_id from public.subscriptions s join public.profiles p on p.id = s.trainer_id
+  where s.auto_renew and s.paid_until < public.kst_today() and s.fail_count < 3 and not p.is_master and p.role = 'trainer'
+    and exists (select 1 from public.billing_keys b where b.trainer_id = s.trainer_id)
+    and not exists (select 1 from public.payments x where x.trainer_id = s.trainer_id and x.kind = 'renew' and x.status in ('failed', 'pending') and (x.created_at at time zone 'Asia/Seoul')::date = public.kst_today());
+$$;
+-- 확인이 안 된 채 10분 넘은 주문 (네트워크 끊김 등)
+create or replace function public.billing_stale() returns setof text
+language sql stable security definer set search_path = public as $$
+  select order_id from public.payments where status = 'pending' and created_at < now() - interval '10 minutes';
+$$;
+
+-- 환불(청약철회): 첫 결제 후 7일 안, 회원을 한 명도 연결하지 않았으면 그 기간 결제(첫 결제 + 등급 올리기) 전액
+create or replace function public.billing_refundable(uid uuid) returns setof public.payments
+language plpgsql stable security definer set search_path = public as $$
+declare f public.payments;
+begin
+  select * into f from public.payments where trainer_id = uid and kind = 'first' and status = 'done' order by id desc limit 1;
+  if f.id is null or f.done_at < now() - interval '7 days' or f.period_end < public.kst_today()
+    or exists (select 1 from public.payments x where x.trainer_id = uid and x.kind = 'renew' and x.status = 'done' and x.id > f.id)
+    or exists (select 1 from public.member_trainers t where t.trainer_id = uid) then raise exception 'no_refund'; end if;
+  return query select * from public.payments x where x.trainer_id = uid and x.status = 'done' and x.id >= f.id order by x.id;
+end $$;
+create or replace function public.refund_ok() returns boolean
+language plpgsql stable security definer set search_path = public as $$
+begin perform public.billing_refundable(auth.uid()); return true; exception when others then return false; end $$;
+create or replace function public.billing_refunded(uid uuid, p_orders text[]) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  perform set_config('app.admin', '1', true);
+  update public.payments set status = 'canceled', message = '7일 안 환불' where trainer_id = uid and order_id = any(p_orders) and status = 'done';
+  update public.subscriptions set auto_renew = false, paid_until = public.kst_today() - 1, period_start = null, next_plan = null, fail_count = 0, updated_at = now() where trainer_id = uid;
+  update public.profiles set sub_until = public.kst_today() - 1 where id = uid;
+end $$;
+
+-- 정기 결제 예약 (Supabase에서 한 번만): select public.billing_schedule('https://<프로젝트>.supabase.co/functions/v1/billing');
+-- 매일 09:00 KST(00:00 UTC)에 Edge Function을 부름. pg_cron · pg_net 확장이 필요해요(Supabase 대시보드 › Database › Extensions).
+create or replace function public.billing_schedule(fn_url text) returns text
+language plpgsql security definer set search_path = public as $$
+begin
+  if not exists (select 1 from pg_extension where extname = 'pg_cron') or not exists (select 1 from pg_extension where extname = 'pg_net') then
+    raise exception 'pg_cron, pg_net 확장을 먼저 켜 주세요';
+  end if;
+  execute format($f$select cron.schedule('crackgym-billing', '0 0 * * *', %L)$f$,
+    format($c$select net.http_post(url := %L, headers := jsonb_build_object('Content-Type', 'application/json', 'x-cron-key', (select v from public.billing_secrets where k = 'cron_key')), body := '{"action":"cron"}'::jsonb, timeout_milliseconds := 300000)$c$, fn_url));
+  return 'ok';
+end $$;
+
+do $$ declare f text; begin
+  foreach f in array array['billing_customer()', 'billing_quote(text)', 'billing_set_auto(boolean)', 'billing_set_next_plan(text)', 'refund_ok()'] loop
+    execute format('revoke all on function public.%s from public, anon', f);
+    execute format('grant execute on function public.%s to authenticated', f);
+  end loop;
+  foreach f in array array['billing_upgrade_amount(uuid, text)', 'billing_cron_ok(text)', 'billing_save_key(uuid, text, text, text)', 'billing_start(uuid, text, text)',
+    'billing_finish(text, boolean, text, text, text)', 'billing_due()', 'billing_stale()', 'billing_refundable(uuid)', 'billing_refunded(uuid, text[])', 'billing_schedule(text)'] loop
+    execute format('revoke all on function public.%s from public, anon, authenticated', f);
+    execute format('grant execute on function public.%s to service_role', f);
+  end loop;
+end $$;
+
+-- ───────── 13. 마스터 지정 (한 번만, 직접 실행) ─────────
 -- 앱에서 가입한 뒤 아래 줄의 이메일을 바꿔 SQL Editor에서 실행하세요.
 --   update public.profiles set is_master = true, role = 'trainer' where id = (select id from auth.users where email = '내이메일@example.com');
