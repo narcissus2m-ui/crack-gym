@@ -39,8 +39,47 @@ async function asUser(sub, fn) {
     return r;
   } catch (e) { await c.query("rollback"); throw e; } finally { c.release(); }
 }
+// ── 결제: Edge Function(billing)과 가짜 토스페이먼츠
+const path = require("path");
+const toss = { failNext: 0, down: false, charges: [], cancels: [], orders: new Map(), issued: 0 };
+async function tossApi(method, p, body) {
+  if (toss.down) throw new Error("network");
+  let m;
+  if (method === "POST" && p === "/v1/billing/authorizations/issue") {
+    if (/^bad/.test(body.authKey)) return { ok: false, status: 400, data: { code: "INVALID_CARD", message: "카드 정보를 확인해 주세요." } };
+    toss.issued++;
+    return { ok: true, status: 200, data: { billingKey: "bk_" + body.customerKey + "_" + toss.issued, customerKey: body.customerKey, method: "카드", card: { issuerCode: "41", number: "43301234****123*" } } };
+  }
+  if (method === "POST" && (m = p.match(/^\/v1\/billing\/(.+)$/))) {
+    toss.charges.push({ billingKey: decodeURIComponent(m[1]), ...body });
+    if (toss.failNext > 0) { toss.failNext--; return { ok: false, status: 400, data: { code: "REJECT_CARD_COMPANY", message: "잔액이 부족해요" } }; }
+    const d = { status: "DONE", paymentKey: "pk_" + body.orderId, orderId: body.orderId, totalAmount: body.amount, receipt: { url: "https://receipt.test/" + body.orderId } };
+    toss.orders.set(body.orderId, d); return { ok: true, status: 200, data: d };
+  }
+  if (method === "POST" && (m = p.match(/^\/v1\/payments\/(.+)\/cancel$/))) { toss.cancels.push(decodeURIComponent(m[1])); return { ok: true, status: 200, data: { status: "CANCELED" } }; }
+  if (method === "GET" && (m = p.match(/^\/v1\/payments\/orders\/(.+)$/))) { const d = toss.orders.get(decodeURIComponent(m[1])); return d ? { ok: true, status: 200, data: d } : { ok: false, status: 404, data: { code: "NOT_FOUND_PAYMENT", message: "없음" } }; }
+  return { ok: false, status: 404, data: { message: "fake toss " + p } };
+}
+// service_role로 함수 호출 (RLS 무시)
+async function serviceRpc(fn, args) {
+  const keys = Object.keys(args || {});
+  const info = (await pool.query("select proretset s from pg_proc where proname=$1 and pronamespace='public'::regnamespace limit 1", [fn])).rows[0] || {};
+  const call = `public.${qi(fn)}(${keys.map((k, i) => `${qi(k)} => $${i + 1}`).join(",")})`;
+  const c = await pool.connect();
+  try {
+    await c.query("begin"); await c.query("set local role service_role"); await c.query("select set_config('request.jwt.claim.sub', '', true)");
+    const r = await c.query(info.s ? `select coalesce(json_agg(t), '[]'::json) as v from ${call} t` : `select ${call} as v`, keys.map((k) => args[k]));
+    await c.query("commit"); return r.rows[0].v;
+  } catch (e) { await c.query("rollback"); throw e; } finally { c.release(); }
+}
+async function billing(body, uid, cronKey) {
+  const { handleBilling } = await import(path.resolve(__dirname, "../supabase/functions/billing/core.js"));
+  const cronOk = cronKey ? !!(await serviceRpc("billing_cron_ok", { k: cronKey })) : false;
+  return handleBilling({ body, uid, cronOk, rpc: serviceRpc, toss: tossApi, ready: true });
+}
 async function handle(method, url, headers, bodyText, bodyBuf) {
   const u = new URL(url); const p = u.pathname;
+  if (p === "/functions/v1/billing") { log.push(method + " " + p); return billing(bodyText ? JSON.parse(bodyText) : {}, tokenUser(headers), headers["x-cron-key"]); }
   if (p.startsWith("/storage/v1/")) return storage(method, u, headers, bodyText, bodyBuf);
   const body = bodyText ? JSON.parse(bodyText) : null;
   log.push(method + " " + p + u.search);
@@ -165,4 +204,4 @@ async function storage(method, u, headers, bodyText, bodyBuf) {
   } catch (e) { return [e.code === "42501" ? 403 : 400, { statusCode: "403", error: "Unauthorized", message: e.message }]; }
   return [404, { message: "storage " + p }];
 }
-module.exports = { handle, pool, ANON, log };
+module.exports = { handle, pool, ANON, log, toss, billing, serviceRpc };

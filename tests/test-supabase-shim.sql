@@ -15,3 +15,9 @@ grant all on storage.objects to authenticated; grant select on storage.buckets t
 alter default privileges in schema public grant all on tables to anon, authenticated;
 alter default privileges in schema public grant all on functions to anon, authenticated;
 alter default privileges in schema public grant all on sequences to anon, authenticated;
+-- service_role (Edge Function용): Supabase처럼 모든 표에 접근
+grant usage on schema public, auth, storage to service_role;
+grant all on all tables in schema public to service_role;
+grant all on all sequences in schema public to service_role;
+alter default privileges in schema public grant all on tables to service_role;
+alter default privileges in schema public grant all on sequences to service_role;

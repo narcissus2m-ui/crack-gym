@@ -36,13 +36,35 @@ GitHub 저장소 Settings → Pages → *Deploy from a branch* → `main` / `/do
 ```bash
 TZ=Asia/Seoul node tests/e2e-fit.js /tmp/fitshots
 ```
-강사·회원·두 번째 강사·마스터 계정으로 연결, 수업 개설, 일정(일간·주간·월간·일괄), 요청 승인, 노쇼, 세션 복구, 과제 도장, 알림, 구독, 서버 권한(RLS), 440px·320px 화면 넘침까지 확인합니다 (142개).
+강사·회원·두 번째 강사·마스터 계정으로 연결, 수업 개설, 일정(일간·주간·월간·일괄), 요청 승인, 노쇼, 세션 복구, 과제 도장, 알림, 구독, 서버 권한(RLS), 440px·320px 화면 넘침까지 확인합니다 (147개).
+```bash
+TZ=Asia/Seoul node tests/e2e-billing.js /tmp/billshots
+```
+가짜 토스페이먼츠로 카드 등록·첫 결제·등급 올리기(차액)·내리기 예약·정기 결제·실패와 재시도·잠금·다시 구독·해지·7일 환불·서버 보안을 확인합니다 (76개).
+
+## 4. 강사 구독 결제 켜기 (토스페이먼츠 자동결제)
+
+앱의 `TOSS_CLIENT_KEY`가 비어 있으면 예전처럼 "구독 신청 → 마스터가 +1개월"로 동작합니다. 켜는 순서:
+
+1. **토스페이먼츠 개발자센터**(developers.tosspayments.com)에 가입하면 테스트 키(`test_ck_…`, `test_sk_…`)가 바로 나옵니다. 실제 판매는 사업자등록·통신판매업 신고 뒤 가맹 심사(자동결제 별도 계약)를 받고 라이브 키(`live_…`)로 바꿉니다.
+2. Supabase **SQL Editor**에서 `supabase/schema.sql`을 다시 실행합니다 (결제 표·함수 추가, 기존 데이터 그대로).
+3. Supabase **Edge Functions**에 `billing` 함수를 만듭니다: `supabase/functions/billing/index.ts`와 `core.js` 두 파일. **Verify JWT는 끕니다** (함수가 직접 로그인 확인). CLI라면 `supabase functions deploy billing`.
+4. **Edge Functions → Secrets**에 `TOSS_SECRET_KEY` = 시크릿 키. (시크릿 키는 앱·저장소·채팅에 넣지 않습니다. `SUPABASE_SERVICE_ROLE_KEY`는 Supabase가 함수에 자동으로 넣어 줍니다.)
+5. **Database → Extensions**에서 `pg_cron`, `pg_net`을 켜고, SQL Editor에서 한 번:
+   ```sql
+   select public.billing_schedule('https://<프로젝트 ref>.supabase.co/functions/v1/billing');
+   ```
+   매일 09:00(KST)에 정기 결제·실패 재시도·확인 안 된 주문 정리를 합니다.
+6. `app/app.jsx`의 `TOSS_CLIENT_KEY`에 클라이언트 키(공개해도 되는 값)를 넣고 빌드합니다.
+7. 사업자 정보: `app/app.jsx`의 `BIZ`와 `manual-src/legal/make.py`의 `BIZ`를 채우고 `python3 manual-src/legal/make.py` → `docs/legal/*.html` (이용약관·환불 정책·개인정보처리방침).
+
+규칙: 결제일부터 한 달(11.29 → 12.28), 다음 결제는 12.29 아침. 실패하면 3일 동안 하루 한 번 다시 시도하고, 그래도 안 되면 잠김(회원·기록은 그대로). 올리기는 바로 + 남은 기간 차액, 내리기는 다음 결제일부터. 해지해도 결제한 기간 끝까지 사용. 첫 결제 7일 안 + 회원 연결 없음이면 전액 환불. 빌링키는 `billing_keys`(앱에서 못 읽음), 결제 상태는 서버 함수만 바꿈.
 
 ## 원칙
 
 - 권한은 화면과 서버(RLS) 둘 다에서 막습니다. 역할: 마스터 / 강사 / 회원.
 - 강사는 가입은 자유지만 구독(sub_until) 전에는 잠금 화면 + 서버에서 회원 등록·수업·일정·과제 불가. 구독 신청은 마스터에게 알림, 마스터가 +1개월로 엶.
-- 강사 구독 등급: 베이직 월 8,900원·5명 / 스탠다드 12,800원·10명 / 프로 16,700원·20명 / 무제한 24,500원. 인원 한도는 서버 트리거(members_limit)로도 막음. 무제한 강사와 연결된 회원은 구독료 감면(member_fee_waived). 등급은 마스터만 지정(set_subscription의 p_plan).
+- 강사 구독 등급: 베이직 월 9,000원·15명 / 스탠다드 15,000원·30명 / 프로 23,800원·무제한. 회원은 무료. 인원 한도는 서버 트리거(members_limit)로도 막음. 등급·만료일은 결제 서버 함수(billing_*) 또는 마스터(set_subscription)만 바꿈.
 - 세션 소진·남은 세션·과제 도장은 저장하지 않고 일정에서 계산합니다 (삭제·취소하면 자동 복구).
 - "선생님"이 아니라 "강사".
 - 아이폰 17 Pro Max(440×956) 기준, 320px에서도 글자 넘침·쪼개짐 없음.

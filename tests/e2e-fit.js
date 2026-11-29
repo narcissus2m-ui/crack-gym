@@ -65,7 +65,7 @@ async function refresh(p) {
   await p.click('button[aria-label="계정과 저장 상태"]');
   await p.click("text=서버에서 새로고침"); await wait(700); await p.click(".sheet >> text=닫기"); await wait(300);
 }
-const SUB = { assign: ["schedule", "과제"], trainers: ["member", "내 강사"] };
+const SUB = { assign: ["schedule", "과제"], trainers: ["member", "내 강사"], usage: ["member", "소진률"], inbox: ["member", "문의"] };
 const tab = async (p, k) => {
   if (SUB[k]) { await p.click(`nav [data-tab=${SUB[k][0]}]`); await wait(250); await p.click(`#sub-${SUB[k][0]} > .seg button:has-text("${SUB[k][1]}")`); }
   else await p.click(`nav [data-tab=${k}]`);
@@ -95,7 +95,7 @@ async function overflowCheck(p, tag) {
 
 (async () => {
   // DB 비우기 → schema.sql 다시 실행(재실행 안전 확인 겸)
-  for (const t of ["notifications", "requests", "assignments", "schedules", "packages", "sessions", "measurements", "member_aliases", "member_trainers", "members", "exercises", "profiles"]) await pool.query(`delete from public.${t}`);
+  for (const t of ["chat_messages", "chat_rooms", "consult_targets", "consults", "notifications", "requests", "assignments", "schedules", "packages", "sessions", "measurements", "member_aliases", "member_trainers", "members", "exercises", "profiles"]) await pool.query(`delete from public.${t}`);
   await pool.query("delete from storage.objects"); await pool.query("delete from auth.users");
   await pool.query(fs.readFileSync(ROOT + "/supabase/schema.sql", "utf8"));
   ok(true, "schema.sql 다시 실행해도 오류 없음");
@@ -189,9 +189,10 @@ async function overflowCheck(p, tag) {
   for (const dd of ["01", "08", "11"]) { await T.click(`#bulk-cal [data-date="${ym}-${dd}"]`); await T.click(`#bulk-times [data-t="19:00"]`); }
   ok((await T.$$("#bulk-list li")).length === 3, "날짜 → 시간 반복으로 3개 담음");
   await shot(T, "t-bulk");
+  const before = await count(`schedules where member_id='${mid}' and starts_at >= '${ym}-01'`); // 월말에는 내일 일정도 다음 달이라 차이로 셈
   await T.click("#bulk-go"); await wait(900);
-  if ((await count(`schedules where member_id='${mid}' and starts_at >= '${ym}-01'`)) !== 3) { await shot(T, "dbg-bulk"); console.log("toast:", await T.textContent(".toast").catch(() => "-"), await T.textContent("#bulk").catch(() => "-")); }
-  ok((await count(`schedules where member_id='${mid}' and starts_at >= '${ym}-01'`)) === 3, "한꺼번에 등록 (3개)");
+  if ((await count(`schedules where member_id='${mid}' and starts_at in ('${at(ym + "-01", "19:00")}', '${at(ym + "-08", "19:00")}', '${at(ym + "-11", "19:00")}')`)) !== 3) { await shot(T, "dbg-bulk"); console.log("toast:", await T.textContent(".toast").catch(() => "-"), await T.textContent("#bulk").catch(() => "-")); }
+  ok((await count(`schedules where member_id='${mid}' and starts_at in ('${at(ym + "-01", "19:00")}', '${at(ym + "-08", "19:00")}', '${at(ym + "-11", "19:00")}')`)) === 3, "한꺼번에 등록 (3개)");
 
   // 지난 수업 (어제) → 소진 확인
   await q1("insert into schedules(id, trainer_id, member_id, kind, starts_at, minutes) values ('past1', $1, $2, 'lesson', $3, 50)", [tid, mid, at(yday, "09:00")]);
@@ -201,6 +202,34 @@ async function overflowCheck(p, tag) {
   await T.waitForSelector("#pkg-sum");
   const kv = await T.$$eval("#pkg-sum b", (b) => b.map((x) => x.textContent));
   ok(kv[0] === "9" && kv[1] === "4", "지난 수업 1회 소진 (남은 9 · 예정 4), 보강은 소진 안 됨");
+
+  // ── 소진률 탭 (강사 전용): 소진률 · 속도 · 남은 세션 · 재등록 예정 달
+  ok((await T.$$eval("#sub-member > .seg button", (b) => b.map((x) => x.textContent))).join() === "회원,소진률,문의", "강사 회원 탭 위에 [회원 | 소진률 | 문의]");
+  await tab(T, "usage"); await T.waitForSelector('#usage-list [data-member="박회원"]');
+  const urow = async () => T.$eval('#usage-list [data-member="박회원"]', (li) => ({ b: li.dataset.bucket, t: li.textContent }));
+  let u = await urow();
+  ok(u.t.includes("소진 1/10회 (10%)") && u.t.includes("남은 세션 9회") && u.t.includes("잡은 수업 4"), "소진률 1/10 · 남은 세션 9 · 잡아 둔 수업 4");
+  ok(u.t.includes("속도 주 1회 · 계획 주 1회") && u.t.includes("알맞음"), "소진 속도 = 최근 끝난 수업 ÷ 주, 계획 = 7 ÷ 1회당 기한");
+  ok(u.t.includes("다이어트") || u.t.includes("유지") || /린매스업|벌크업|지구력/.test(u.t), "회원 목표(운동 목적) 표시");
+  const pkgId = (await q1("select id, expires_on from packages where member_id=$1", [mid]))[0];
+  const bucketOf = (d) => (d.slice(0, 7) === today.slice(0, 7) ? "this" : d.slice(0, 7) === iso(new Date(new Date(today + "T00:00").setMonth(new Date(today + "T00:00").getMonth() + 1, 1))).slice(0, 7) ? "next" : "later");
+  // 기한을 사흘 뒤로 줄이면 → 기한이 재등록 날짜, 남는 세션 경고
+  await q1("update packages set expires_on = $2 where id=$1", [pkgId.id, addD(3)]); await refresh(T); await tab(T, "usage");
+  u = await urow();
+  ok(u.b === bucketOf(addD(3)), `기한이 먼저 오면 기한 달로 재등록 예정 (${u.b})`);
+  ok(await T.$('#usage-list [data-member="박회원"] .warn'), "기한 안에 못 쓸 세션이 남으면 경고");
+  await T.click(`#usage-tiles [data-f="${u.b === "later" ? "this" : u.b}"]`); await wait(200);
+  ok(u.b === "later" ? !(await T.$('#usage-list [data-member="박회원"]')) : !!(await T.$('#usage-list [data-member="박회원"]')), "타일 누르면 그 달 회원만");
+  await overflowCheck(T, "440px 소진률"); await shot(T, "t-usage");
+  await T.setViewportSize({ width: 320, height: 640 }); await wait(200); await overflowCheck(T, "320px 소진률"); await shot(T, "t-usage-320"); await T.setViewportSize({ width: 440, height: 956 });
+  // 세션을 다 쓰면 → 지금 필요
+  await q1("update packages set total = 1 where id=$1", [pkgId.id]); await refresh(T); await tab(T, "usage");
+  u = await urow();
+  ok(u.b === "now" && u.t.includes("지금 필요"), "세션을 다 쓰면 '지금 필요'");
+  await tab(T, "home"); await T.waitForSelector("#renew-home");
+  ok((await T.$$eval("#renew-home b", (b) => b.map((x) => x.textContent)))[2] === "1명", "강사 홈 재등록 예정: 지금 필요 1명");
+  await T.click("#renew-home"); await T.waitForSelector("#usage-list"); ok(true, "홈 재등록 카드 → 소진률 화면");
+  await q1("update packages set total = 10, expires_on = $2 where id=$1", [pkgId.id, pkgId.expires_on]); await refresh(T);
 
   // ── 회원 가입 → 초대 코드 연결
   const M = await open(browser, "member");
@@ -213,6 +242,7 @@ async function overflowCheck(p, tag) {
   ok((await q1("select user_id from members where id=$1", [mid]))[0].user_id === muid, "초대 코드로 강사와 연결");
   ok((await count(`notifications where user_id='${tid}' and kind='link'`)) === 1, "강사에게 연결 알림");
   await tab(M, "trainers"); await M.waitForSelector('[data-trainer="김코치"]');
+  ok(!(await M.$$eval("#sub-member > .seg button", (b) => b.map((x) => x.textContent))).includes("소진률") && !(await M.$("#usage-list")) && !(await M.$("#renew-home")), "회원 계정에는 소진률 화면·재등록 카드 없음");
   ok((await M.textContent('[data-trainer="김코치"]')).includes("남은 세션 9회"), "회원 강사 탭: 연결된 강사 목록 + 남은 세션");
 
   // 강사 프로필 작성 → 회원에게 보임
@@ -368,7 +398,8 @@ async function overflowCheck(p, tag) {
   ok((await count("members where name='여섯째'")) === 0 && (await T.textContent(".toast")).includes("15명까지"), "화면: 한도 넘으면 추가 막고 등급 올리기 안내");
   await T.click('button[aria-label="계정과 저장 상태"]'); await T.waitForSelector("#tplan-line");
   ok((await T.textContent("#tplan-state")) === "베이직", "강사 계정 화면: 내 구독 등급");
-  await T.click("#tplan-change"); await overflowCheck(T, "440px 내 구독 등급 바꾸기"); await shot(T, "t-plan"); await T.click(".sheet >> text=닫기");
+  await T.click("#tplan-change"); await overflowCheck(T, "440px 내 구독 등급 바꾸기");
+  ok((await T.textContent("#plan-pick")).includes("상담 요청 주 5건") && (await T.textContent("#plan-pick")).includes("상담 요청 주 10건") && (await T.textContent("#plan-pick")).includes("상담 요청 무제한"), "등급 고르기: 주간 상담 요청 5 · 10 · 무제한 표시"); await shot(T, "t-plan"); await T.click(".sheet >> text=닫기");
   await q1("DELETE FROM members WHERE id LIKE 'lim%'");
   await q1("update profiles set plan='pro' where id=$1", [tid]);
   await refresh(T);
@@ -378,8 +409,130 @@ async function overflowCheck(p, tag) {
   ok(!(await M.$("#sub-state")) && !(await M.textContent(".sheet")).includes("500원"), "회원 계정 화면: 구독 카드 없음 (회원 무료)");
   await shot(M, "m-account"); await M.click(".sheet >> text=닫기");
 
+  // ── 강사 찾기 · 문의 채팅 · 상담 요청 (등급별 주간 한도 5 · 10 · 무제한)
+  await tab(T, "member"); ok((await T.$$eval("#sub-member > .seg button", (b) => b.map((x) => x.textContent))).join() === "회원,소진률,문의", "강사 회원 탭 위에 [회원 | 소진률 | 문의]");
+  await T.click('button[aria-label="계정과 저장 상태"]'); await T.waitForSelector("#tp-find");
+  await T.selectOption("#tp-reg-sido", "서울"); await T.selectOption("#tp-reg-sgg", "강남구"); await T.click("#tp-reg-add");
+  await T.selectOption("#tp-reg-sido", "경기"); await T.click("#tp-reg-add");
+  ok((await T.$$eval("#tp-regions li span", (s) => s.map((x) => x.textContent))).join() === "서울 강남구,경기 전체", "강사 프로필: 활동 지역 시·군·구 / 시·도 전체로 추가");
+  await T.click('#tp-svc [data-svc="diet"]'); await T.click('#tp-svc [data-svc="rehab"]'); await T.check("#tp-listed");
+  await overflowCheck(T, "440px 강사 찾기 설정"); await shot(T, "t-find-settings");
+  await T.click("#tp-save"); await T.waitForSelector("#tp-msg"); await T.click(".sheet >> text=닫기");
+  const tp1 = (await q1("select tprofile from profiles where id=$1", [tid]))[0].tprofile;
+  ok(tp1.listed === true && tp1.regions.join() === "서울 강남구,경기" && tp1.services.join() === "diet,rehab" && tp1.philosophy.includes("다치지"), "서버: 지역·서비스·공개 저장 (기존 프로필 유지)");
+  // 다른 강사들: 베이직(서울 전체·다이어트), 비공개, 구독 끝남
+  const mkT = async (name, plan, until, tpj) => { const id = (await q1("insert into auth.users(raw_user_meta_data) values ($1) returning id", [{ role: "trainer", display_name: name }]))[0].id; await q1("update profiles set plan=$2, sub_until=$3, tprofile=$4 where id=$1", [id, plan, until, tpj]); return id; };
+  const bid = await mkT("최베이직", "basic", addD(30), { nickname: "최베이직", regions: ["서울"], services: ["diet"], listed: true });
+  await mkT("숨은강사", "pro", addD(30), { nickname: "숨은강사", regions: ["서울 강남구"], services: ["diet"], listed: false });
+  await mkT("만료강사", "pro", addD(-2), { nickname: "만료강사", regions: ["서울 강남구"], services: ["diet"], listed: true });
+  const sid = await mkT("스탠강사", "standard", addD(30), { nickname: "스탠강사", regions: ["부산 해운대구"], services: ["diet"], listed: true });
+
+  // 강사 없는 회원: 내 강사 › 강사 찾기
+  const M3 = await open(browser, "member3");
+  await signup(M3, "회원", "정회원", "m3@test.kr");
+  const m3 = (await q1("select id from profiles where display_name='정회원'"))[0].id;
+  await tab(M3, "trainers"); await M3.waitForSelector("#trainers");
+  ok((await M3.$$eval("#trainers > .seg button", (b) => b.map((x) => x.textContent))).join() === "내 강사,강사 찾기,채팅", "회원 내 강사 화면: [내 강사 | 강사 찾기 | 채팅]");
+  await M3.click('#trainers > .seg button:has-text("강사 찾기")'); await M3.waitForSelector("#f-go");
+  await M3.selectOption("#f-sido", "서울"); await M3.selectOption("#f-sgg", "강남구"); await M3.selectOption("#f-svc", "diet"); await M3.click("#f-go"); await M3.waitForSelector("#find-list"); await wait(300);
+  let names = await M3.$$eval("#find-list [data-trainer]", (l) => l.map((x) => x.dataset.trainer));
+  ok(names.join() === "최베이직,코치K", "서울 강남구 · 다이어트: 강남구 강사 + 서울 전체 강사 (비공개·구독 끝난 강사 빠짐)");
+  await M3.selectOption("#f-svc", "rehab"); await M3.click("#f-go"); await wait(500);
+  ok((await M3.$$eval("#find-list [data-trainer]", (l) => l.map((x) => x.dataset.trainer))).join() === "코치K", "서비스로 거르기 (재활·통증)");
+  await M3.selectOption("#f-sido", "경기"); await M3.selectOption("#f-sgg", "수원시"); await M3.selectOption("#f-svc", ""); await M3.click("#f-go"); await wait(500);
+  ok((await M3.$$eval("#find-list [data-trainer]", (l) => l.map((x) => x.dataset.trainer))).join() === "코치K", "경기 전체 강사는 경기 수원시 검색에도 나옴");
+  await M3.selectOption("#f-sido", "부산"); await M3.click("#f-go"); await wait(500);
+  ok((await M3.$$eval("#find-list [data-trainer]", (l) => l.map((x) => x.dataset.trainer))).join() === "스탠강사", "부산 전체 검색 → 부산 해운대구 강사");
+  const ft = (await asRole(m3, "select * from public.find_trainers('서울', '강남구', null)")).rows || [];
+  ok(ft.length === 2 && ft.every((r) => !("display_name" in r) && !("plan" in r) && !("sub_until" in r)), "서버: 찾기 결과엔 공개 프로필만 (실명·등급·구독 없음)");
+  ok(((await asRole(m3, "select id from public.profiles where id=$1", [tid])).rows || []).length === 0, "서버: 연결 안 된 회원은 강사 profiles 표를 직접 못 봄");
+  await M3.selectOption("#f-sido", "서울"); await M3.selectOption("#f-sgg", "강남구"); await M3.click("#f-go"); await wait(500);
+  await overflowCheck(M3, "440px 강사 찾기"); await shot(M3, "m-find");
+  await M3.click('#find-list [data-trainer="코치K"] .minfo'); await M3.waitForSelector("#pub-profile");
+  ok((await M3.textContent("#pub-regions")).includes("서울 강남구") && (await M3.textContent("#pub-regions")).includes("경기 전체") && (await M3.textContent("#pub-svc")).includes("재활·통증") && (await M3.textContent("#pub-philo")).includes("다치지"), "공개 프로필: 지역·서비스·철학");
+  await overflowCheck(M3, "440px 공개 프로필"); await shot(M3, "m-pub-profile");
+
+  // 문의하기 → 1:1 채팅
+  await M3.click("#pub-ask"); await M3.waitForSelector("#chat-room");
+  await M3.fill("#chat-text", "안녕하세요, 재활 PT 문의드려요"); await M3.click("#chat-send"); await M3.waitForSelector(".msg.me");
+  const room = (await q1("select * from chat_rooms where member_uid=$1", [m3]))[0];
+  ok(room && room.trainer_id === tid && (await count(`chat_messages where room_id='${room.id}'`)) === 1, "문의하기 → 강사와 채팅방 + 메시지 저장");
+  ok((await q1("select title from notifications where user_id=$1 and kind='chat'", [tid]))[0]?.title === "새 문의", "강사에게 '새 문의' 알림");
+  await M3.fill("#chat-text", "주 2회 가능해요"); await M3.click("#chat-send"); await wait(500);
+  ok((await count(`notifications where user_id='${tid}' and kind='chat'`)) === 1, "안 읽은 채팅 알림은 한 번만");
+  // 서버: 다른 사람은 이 방을 못 읽고 못 씀
+  ok(((await asRole(muid, "select * from chat_messages where room_id=$1", [room.id])).rows || []).length === 0, "서버: 방에 없는 회원은 메시지를 못 읽음");
+  ok(!!(await asRole(muid, "select public.send_chat($1, 'x')", [room.id])).error, "서버: 방에 없는 회원은 메시지를 못 보냄");
+  ok(!!(await asRole(m3, "insert into chat_messages(room_id, sender, body) values ($1, $2, 'x')", [room.id, m3])).error, "서버: 메시지 직접 쓰기 막힘 (함수로만)");
+  ok(!!(await asRole(m3, "select public.open_chat($1)", [(await q1("select id from profiles where display_name='숨은강사'"))[0].id])).error, "서버: 찾기에 안 보이는 강사에겐 문의 불가");
+  await overflowCheck(M3, "440px 채팅방"); await shot(M3, "m-chat");
+
+  // 강사: 회원 탭 › 문의 → 채팅 답장
+  await refresh(T); await tab(T, "inbox"); await T.waitForSelector('#chat-list [data-chat="정회원"]');
+  ok((await T.textContent('#chat-list [data-chat="정회원"]')).includes("주 2회") && !!(await T.$('#chat-list [data-chat="정회원"] .cbadge')), "강사 문의 화면: 채팅 목록 + 안 읽은 수");
+  ok((await T.textContent("#consult-quota")).includes("무제한"), "프로 강사: 이번 주 상담 요청 무제한 표시");
+  await T.click('#chat-list [data-chat="정회원"] .minfo'); await T.waitForSelector("#chat-room");
+  await T.fill("#chat-text", "네, 화요일 저녁 어떠세요?"); await T.click("#chat-send"); await T.waitForSelector(".msg.me");
+  await M3.waitForSelector('.msg:not(.me) >> text=화요일 저녁', { timeout: 9000 }); ok(true, "회원 채팅방에 강사 답장이 몇 초 안에 보임");
+  // 강사: 채팅에서 회원 등록 + 초대 코드 → 회원이 눌러 연결
+  await T.click("#chat-invite"); await T.click("#chat-invite-go"); await T.waitForSelector(".msg.me >> text=초대 코드");
+  await M3.waitForSelector(".msg [data-code]", { timeout: 9000 }); await M3.click(".msg [data-code]"); await wait(1500);
+  ok((await count(`members m join member_trainers t on t.member_id=m.id where m.user_id='${m3}' and t.trainer_id='${tid}'`)) === 1, "채팅의 초대 코드 → 회원이 눌러 강사와 연결");
+  await refresh(T); await tab(T, "inbox"); await T.click('#chat-list [data-chat="정회원"] .minfo'); await T.waitForSelector("#chat-room");
+  ok(!(await T.$("#chat-invite")), "연결된 회원 채팅엔 회원 등록 버튼 없음");
+  await overflowCheck(T, "440px 강사 채팅방"); await shot(T, "t-chat");
+
+  // 상담 요청서: 베이직 강사가 이번 주 5건을 이미 받았으면 빠짐
+  for (let i = 0; i < 5; i++) { const c = (await q1("insert into consults(member_uid, sido, created_at) values ($1, '서울', now() - interval '8 days') returning id", [muid]))[0].id; await q1("insert into consult_targets(consult_id, trainer_id) values ($1, $2)", [c, bid]); }
+  ok((({ used, limit }) => used === 5 && limit === 5)((await asRole(bid, "select public.consult_quota() q")).rows[0].q), "서버: 베이직 이번 주 받은 요청 5 / 5");
+  await refresh(M3); await tab(M3, "trainers"); await M3.click('#trainers > .seg button:has-text("강사 찾기")'); await M3.waitForSelector("#consult-open");
+  await M3.click("#consult-open"); await M3.waitForSelector("#consult");
+  ok((await M3.inputValue("#c-sido")) === "서울" && (await M3.inputValue("#c-sgg")) === "강남구", "검색한 지역이 상담 요청서에 미리 채워짐 (다시 입력 안 함)");
+  ok(/region_required/.test((await asRole(m3, "select public.send_consult('', '', '{}', '')")).error || ""), "서버: 지역 없이 상담 요청 불가");
+  await M3.selectOption("#c-sido", "서울"); await M3.selectOption("#c-sgg", "강남구"); await M3.click('#c-svc [data-svc="diet"]'); await M3.fill("#c-memo", "3개월 5kg 감량, 평일 저녁");
+  await overflowCheck(M3, "440px 상담 요청서"); await shot(M3, "m-consult");
+  await M3.click("#c-send"); await M3.waitForSelector("#consult-msg");
+  ok((await M3.textContent("#consult-msg")).includes("강사 1명에게"), "상담 요청 → 한도 남은 강사에게만 (베이직 5/5는 빠짐)");
+  const cs = (await q1("select id from consults where member_uid=$1", [m3]))[0];
+  ok((await q1("select trainer_id from consult_targets where consult_id=$1", [cs.id])).map((r) => r.trainer_id).join() === tid, "서버: 요청서는 코치K에게만 감");
+  ok((await count(`notifications where user_id='${tid}' and kind='consult'`)) === 1, "강사에게 '새 상담 요청' 알림");
+  ok(/consult_daily/.test((await asRole(m3, "select public.send_consult('서울', '', '{}', '')")).error || ""), "서버: 회원 상담 요청은 하루 한 번");
+  ok(/member_only/.test((await asRole(tid, "select public.send_consult('서울', '', '{}', '')")).error || ""), "서버: 강사는 상담 요청을 못 보냄");
+  // 지난주 받은 건 이번 주 한도에 안 셈 → 다음 요청은 베이직에게 감
+  await q1("update consult_targets set created_at = now() - interval '8 days' where trainer_id=$1", [bid]);
+  const r2 = (await asRoleCommit(muid, "select public.send_consult('서울', '송파구', array['diet'], '체중 감량') r")).rows[0].r;
+  ok(r2.sent === 1 && (await count(`consult_targets where trainer_id='${bid}' and created_at > now() - interval '1 day'`)) === 1, "지난주 받은 건 빼고 셈 → 새 주에 베이직이 다시 받음");
+  // 스탠다드 10건 한도
+  for (let i = 0; i < 10; i++) { const c = (await q1("insert into consults(member_uid, sido, created_at) values ($1, '부산', now() - interval '8 days') returning id", [muid]))[0].id; await q1("insert into consult_targets(consult_id, trainer_id) values ($1, $2)", [c, sid]); }
+  ok((({ used, limit }) => used === 10 && limit === 10)((await asRole(sid, "select public.consult_quota() q")).rows[0].q), "서버: 스탠다드 한도 10건");
+  // 강사: 받은 요청 → 상담 시작
+  await refresh(T); await tab(T, "inbox"); await T.waitForSelector('#consult-list [data-consult="정회원"]');
+  ok((await T.textContent('#consult-list [data-consult="정회원"]')).includes("서울 강남구") && (await T.textContent('#consult-list [data-consult="정회원"]')).includes("5kg"), "강사 문의 화면: 받은 요청서 (지역·메모)");
+  ok((await T.textContent("#consult-quota")).includes("이번 주 1"), "이번 주 받은 상담 요청 수");
+  await overflowCheck(T, "440px 강사 문의"); await shot(T, "t-inbox");
+  await T.click('#consult-list [data-consult="정회원"] [data-act="accept"]'); await T.waitForSelector("#chat-room");
+  ok((await q1("select status from consult_targets where consult_id=$1", [cs.id]))[0].status === "accepted", "상담 시작 → 수락 저장, 채팅방으로");
+  // 처음 이야기하는 회원이면 새 채팅방 + 요청 내용이 첫 메시지
+  const bc = (await q1("select consult_id from consult_targets where trainer_id=$1 and created_at > now() - interval '1 day'", [bid]))[0].consult_id;
+  const brid = (await asRoleCommit(bid, "select public.decide_consult($1, true) r", [bc])).rows[0].r;
+  ok(brid && (await q1("select body from chat_messages where room_id=$1", [brid]))[0].body.includes("송파구"), "새 상담 채팅방: 요청 내용이 첫 메시지");
+  ok((await q1("select title from notifications where user_id=$1 and kind='chat' order by id desc", [muid]))[0]?.title === "상담 시작", "회원에게 '상담 시작' 알림");
+  ok(!!(await asRole(sid, "select public.decide_consult($1, true)", [bc])).error, "서버: 다른 강사의 요청서는 처리 못 함");
+  await tab(M3, "trainers"); await M3.click('#trainers > .seg button:has-text("강사 찾기")'); await M3.waitForSelector("#my-consults");
+  ok((await M3.textContent("#my-consults")).includes("보냄 1 · 답함 1"), "회원: 보낸 상담 요청 (보냄·답함 수)");
+  for (const w of [320]) {
+    await M3.setViewportSize({ width: w, height: 640 }); await T.setViewportSize({ width: w, height: 640 });
+    await M3.click('#trainers > .seg button:has-text("강사 찾기")'); await M3.click("#f-go"); await wait(500); await overflowCheck(M3, `${w}px 강사 찾기`); await shot(M3, `m-find-${w}`);
+    await M3.click('#find-list [data-trainer="코치K"] .minfo'); await overflowCheck(M3, `${w}px 공개 프로필`);
+    await M3.click("#pub-ask"); await M3.waitForSelector("#chat-room"); await overflowCheck(M3, `${w}px 채팅방`); await shot(M3, `m-chat-${w}`);
+    await M3.click('#trainers > .seg button:has-text("채팅")'); await M3.waitForSelector("#chat-list"); await overflowCheck(M3, `${w}px 채팅 목록`);
+    await tab(T, "inbox"); await T.waitForSelector("#consult-list"); await overflowCheck(T, `${w}px 강사 문의`); await shot(T, `t-inbox-${w}`);
+    await T.click('button[aria-label="계정과 저장 상태"]'); await T.waitForSelector("#tp-find"); await overflowCheck(T, `${w}px 강사 찾기 설정`); await T.click(".sheet >> text=닫기");
+    await M3.setViewportSize({ width: 440, height: 956 }); await T.setViewportSize({ width: 440, height: 956 });
+  }
+
   // ── 화면 검사: 440px(아이폰 17 Pro Max) · 320px, 강사·회원·마스터
-  const views = [["T", T, ["home", "schedule", "assign", "member", "workout", "nutrition", "stats"]], ["M", M, ["home", "schedule", "assign", "trainers", "workout", "nutrition", "stats", "member"]], ["MS", T2, ["master", "schedule"]]];
+  const views = [["T", T, ["home", "schedule", "assign", "member", "usage", "inbox", "workout", "nutrition", "stats"]], ["M", M, ["home", "schedule", "assign", "trainers", "workout", "nutrition", "stats", "member"]], ["MS", T2, ["master", "schedule"]]];
   for (const w of [440, 320]) {
     for (const [tag, p, tabs] of views) {
       await p.setViewportSize({ width: w, height: w === 440 ? 956 : 640 });

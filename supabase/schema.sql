@@ -789,6 +789,535 @@ create policy session_media_delete on storage.objects for delete to authenticate
     select 1 from public.exercises e where e.id = (storage.foldername(name))[2] and e.created_by is distinct from auth.uid())))
     or ((storage.foldername(name))[1] <> 'lib' and public.can_access_member((storage.foldername(name))[1]))));
 
--- ───────── 12. 마스터 지정 (한 번만, 직접 실행) ─────────
+-- ───────── 12. 강사 구독 결제 (토스페이먼츠 자동결제, 2026-11-29) ─────────
+-- 흐름: 강사가 카드 등록 → Edge Function(billing)이 빌링키 발급·첫 결제 → 매일 09시(KST) 정기 결제.
+-- 결제·만료일·등급 변경은 서버 함수만 할 수 있고(service_role 전용), 앱은 상태를 읽기만 해요.
+-- 주기: 결제일부터 한 달(예: 11.29 ~ 12.28), 다음 결제는 12.29 아침. profiles.sub_until은 결제일 당일까지 열어 두려고 paid_until + 1.
+-- 결제 실패: 3일 동안 하루 한 번 다시 시도(sub_until을 하루씩 연장), 세 번 다 실패하면 기존 잠금(is_active_trainer)으로 막힘.
+create table if not exists public.subscriptions (
+  trainer_id uuid primary key references public.profiles(id) on delete cascade,
+  customer_key text not null unique default ('cg_' || replace(gen_random_uuid()::text, '-', '')),  -- 토스 고객 키 (추측 불가 값)
+  card text,                                  -- 화면 표시용: "신한 · 123*"
+  auto_renew boolean not null default false,  -- 자동 결제 켜짐
+  next_plan text check (next_plan in ('basic', 'standard', 'pro')),  -- 다음 결제일부터 바뀔 등급 (내리기)
+  period_start date, paid_until date,         -- 지금 결제된 기간
+  fail_count int not null default 0, last_error text,
+  updated_at timestamptz not null default now()
+);
+create table if not exists public.billing_keys (   -- 빌링키: 앱에서는 절대 못 읽음
+  trainer_id uuid primary key references public.profiles(id) on delete cascade,
+  billing_key text not null,
+  created_at timestamptz not null default now()
+);
+create table if not exists public.payments (
+  id bigserial primary key,
+  trainer_id uuid not null references public.profiles(id) on delete cascade,
+  order_id text not null unique,
+  kind text not null check (kind in ('first', 'renew', 'upgrade')),
+  plan text not null, amount int not null,
+  period_start date, period_end date,
+  status text not null default 'pending' check (status in ('pending', 'done', 'failed', 'canceled')),
+  payment_key text, receipt_url text, message text,
+  created_at timestamptz not null default now(), done_at timestamptz
+);
+create index if not exists payments_trainer_idx on public.payments(trainer_id, id desc);
+-- 같은 기간을 두 번 결제하지 않게 (동시에 두 번 눌러도)
+create unique index if not exists payments_once on public.payments(trainer_id, period_start) where kind in ('first', 'renew') and status in ('pending', 'done');
+create table if not exists public.billing_secrets (k text primary key, v text not null);  -- 정기 결제 호출 확인용 키
+insert into public.billing_secrets (k, v) values ('cron_key', encode(gen_random_bytes(24), 'hex')) on conflict (k) do nothing;
+
+alter table public.subscriptions enable row level security;
+alter table public.billing_keys enable row level security;
+alter table public.payments enable row level security;
+alter table public.billing_secrets enable row level security;
+drop policy if exists subscriptions_select on public.subscriptions;
+create policy subscriptions_select on public.subscriptions for select to authenticated using (trainer_id = auth.uid() or public.is_master());
+drop policy if exists payments_select on public.payments;
+create policy payments_select on public.payments for select to authenticated using (trainer_id = auth.uid() or public.is_master());
+revoke all on public.billing_keys, public.billing_secrets from anon, authenticated;
+revoke insert, update, delete on public.subscriptions, public.payments from anon, authenticated;
+
+create or replace function public.kst_today() returns date language sql stable as $$ select (now() at time zone 'Asia/Seoul')::date $$;
+create or replace function public.plan_price(p text) returns int language sql immutable as $$
+  select case p when 'basic' then 9000 when 'standard' then 15000 when 'pro' then 23800 end;
+$$;
+create or replace function public.plan_name(p text) returns text language sql immutable as $$
+  select case p when 'basic' then '베이직' when 'standard' then '스탠다드' when 'pro' then '프로' else '' end;
+$$;
+-- 한 달 기간의 마지막 날 (11.29 시작 → 12.28)
+create or replace function public.period_end_of(s date) returns date language sql immutable as $$ select ((s + interval '1 month')::date - 1) $$;
+
+-- 강사: 토스 고객 키 (처음 부르면 만들어짐)
+create or replace function public.billing_customer() returns text
+language plpgsql security definer set search_path = public as $$
+declare me public.profiles; k text;
+begin
+  select * into me from public.profiles where id = auth.uid();
+  if me.id is null or me.role <> 'trainer' or me.is_master then raise exception 'not_billable'; end if;
+  insert into public.subscriptions (trainer_id) values (me.id) on conflict (trainer_id) do nothing;
+  select customer_key into k from public.subscriptions where trainer_id = me.id;
+  return k;
+end $$;
+
+-- 등급 올리기 차액: (새 요금 - 지금 요금) × 남은 날 / 기간 날수, 10원 단위 버림, 100원 미만이면 0(바로 바꿔 줌)
+create or replace function public.billing_upgrade_amount(uid uuid, p text) returns int
+language plpgsql stable security definer set search_path = public as $$
+declare pr public.profiles; s public.subscriptions; amt int;
+begin
+  select * into pr from public.profiles where id = uid;
+  select * into s from public.subscriptions where trainer_id = uid;
+  if s.paid_until is null or s.paid_until < public.kst_today() or s.period_start is null then raise exception 'not_paid'; end if;
+  if public.plan_price(p) is null or public.plan_price(p) <= coalesce(public.plan_price(pr.plan), 0) then raise exception 'not_upgrade'; end if;
+  amt := floor((public.plan_price(p) - coalesce(public.plan_price(pr.plan), 0))::numeric * (s.paid_until - public.kst_today() + 1) / (s.paid_until - s.period_start + 1) / 10) * 10;
+  return case when amt < 100 then 0 else amt end;
+end $$;
+create or replace function public.billing_quote(p_plan text) returns int
+language sql stable security definer set search_path = public as $$ select public.billing_upgrade_amount(auth.uid(), p_plan) $$;
+
+-- 강사: 자동 결제 끄기(해지) · 다시 켜기. 해지해도 결제된 기간 끝까지 사용
+create or replace function public.billing_set_auto(p_on boolean) returns void
+language plpgsql security definer set search_path = public as $$
+declare s public.subscriptions;
+begin
+  select * into s from public.subscriptions where trainer_id = auth.uid();
+  if s.trainer_id is null then raise exception 'no_card'; end if;
+  if p_on and not exists (select 1 from public.billing_keys where trainer_id = s.trainer_id) then raise exception 'no_card'; end if;
+  if p_on and (s.paid_until is null or s.paid_until < public.kst_today()) then raise exception 'not_paid'; end if;
+  update public.subscriptions set auto_renew = p_on, next_plan = case when p_on then next_plan else null end, updated_at = now() where trainer_id = s.trainer_id;
+  if s.paid_until is not null and s.fail_count = 0 then
+    perform set_config('app.admin', '1', true);
+    update public.profiles set sub_until = s.paid_until + case when p_on then 1 else 0 end where id = s.trainer_id and sub_until >= s.paid_until;
+  end if;
+end $$;
+
+-- 강사: 등급 내리기 예약 (다음 결제일부터). 지금 등급을 고르면 예약 취소
+create or replace function public.billing_set_next_plan(p_plan text) returns void
+language plpgsql security definer set search_path = public as $$
+declare pr public.profiles; s public.subscriptions;
+begin
+  select * into pr from public.profiles where id = auth.uid();
+  select * into s from public.subscriptions where trainer_id = auth.uid();
+  if s.paid_until is null or s.paid_until < public.kst_today() or not s.auto_renew then raise exception 'not_paid'; end if;
+  if public.plan_price(p_plan) is null then raise exception 'bad_plan'; end if;
+  if public.plan_price(p_plan) > coalesce(public.plan_price(pr.plan), 0) then raise exception 'use_upgrade'; end if;
+  update public.subscriptions set next_plan = case when p_plan = pr.plan then null else p_plan end, updated_at = now() where trainer_id = s.trainer_id;
+end $$;
+
+-- ↓ 여기부터는 Edge Function(service_role)만 부름
+create or replace function public.billing_cron_ok(k text) returns boolean
+language sql stable security definer set search_path = public as $$ select exists (select 1 from public.billing_secrets where billing_secrets.k = 'cron_key' and v = billing_cron_ok.k) $$;
+
+create or replace function public.billing_save_key(uid uuid, ckey text, bkey text, p_card text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not exists (select 1 from public.subscriptions where trainer_id = uid and customer_key = ckey) then raise exception 'customer_mismatch'; end if;
+  insert into public.billing_keys (trainer_id, billing_key) values (uid, bkey)
+    on conflict (trainer_id) do update set billing_key = excluded.billing_key, created_at = now();
+  update public.subscriptions set card = p_card, updated_at = now() where trainer_id = uid;
+end $$;
+
+-- 결제 주문 만들기. kind: auto(카드 등록 직후·다시 구독: 첫 결제 또는 밀린 결제) / first / renew / upgrade
+-- 결과: {none} 결제할 것 없음, {free} 바로 바뀜, 또는 주문 {order_id, amount, order_name, customer_key, billing_key}
+create or replace function public.billing_start(uid uuid, kind text, p_plan text default null) returns json
+language plpgsql security definer set search_path = public as $$
+declare pr public.profiles; s public.subscriptions; bk text; k text := kind; p text; ps date; pe date; amt int; oid text; today date := public.kst_today();
+begin
+  select * into pr from public.profiles where id = uid;
+  if pr.id is null or pr.role <> 'trainer' or pr.is_master then raise exception 'not_billable'; end if;
+  select * into s from public.subscriptions where trainer_id = uid;
+  select billing_key into bk from public.billing_keys where trainer_id = uid;
+  if bk is null then raise exception 'no_card'; end if;
+  -- 오래 걸린 주문(10분 넘게 확인 안 됨)은 Edge Function이 토스에 물어본 뒤 정리
+  if k = 'auto' then
+    if s.paid_until is not null and s.paid_until >= today and s.fail_count = 0 then return json_build_object('none', true); end if;
+    k := case when s.paid_until is not null and s.auto_renew and s.fail_count between 1 and 2 and s.paid_until >= today - 3 then 'renew' else 'first' end;
+  end if;
+  if k = 'first' then
+    p := coalesce(p_plan, pr.plan, 'standard');
+    if s.paid_until is not null and s.paid_until >= today and s.fail_count = 0 then raise exception 'already_paid'; end if;
+    ps := today; pe := public.period_end_of(today); amt := public.plan_price(p);
+  elsif k = 'renew' then
+    p := coalesce(s.next_plan, pr.plan, 'standard');
+    if s.paid_until is null or s.paid_until >= today then raise exception 'not_due'; end if;
+    ps := s.paid_until + 1; pe := public.period_end_of(ps); amt := public.plan_price(p);
+  elsif k = 'upgrade' then
+    p := p_plan; amt := public.billing_upgrade_amount(uid, p); ps := today; pe := s.paid_until;
+    if amt = 0 then
+      perform set_config('app.admin', '1', true);
+      update public.profiles set plan = p where id = uid;
+      update public.subscriptions set next_plan = null, updated_at = now() where trainer_id = uid;
+      return json_build_object('free', true);
+    end if;
+  else raise exception 'bad_kind'; end if;
+  if amt is null then raise exception 'bad_plan'; end if;
+  oid := 'cg' || to_char(now() at time zone 'Asia/Seoul', 'YYMMDD') || '_' || substr(md5(gen_random_uuid()::text), 1, 18);
+  begin
+    insert into public.payments (trainer_id, order_id, kind, plan, amount, period_start, period_end) values (uid, oid, k, p, amt, ps, pe);
+  exception when unique_violation then raise exception 'busy'; end;
+  return json_build_object('order_id', oid, 'amount', amt, 'customer_key', s.customer_key, 'billing_key', bk, 'kind', k,
+    'order_name', 'Crack GYM 강사 구독 · ' || public.plan_name(p) || case when k = 'upgrade' then ' 등급 올리기 차액' else ' 1개월' end);
+end $$;
+
+-- 결제 결과 반영 (같은 주문을 두 번 보내도 한 번만)
+create or replace function public.billing_finish(p_order text, p_ok boolean, p_key text default null, p_receipt text default null, p_msg text default null) returns json
+language plpgsql security definer set search_path = public as $$
+declare o public.payments; s public.subscriptions; n int;
+begin
+  select * into o from public.payments where order_id = p_order for update;
+  if o.id is null then raise exception 'no_order'; end if;
+  if o.status <> 'pending' then return json_build_object('ok', o.status = 'done', 'again', true); end if;
+  perform set_config('app.admin', '1', true);
+  update public.payments set status = case when p_ok then 'done' else 'failed' end, payment_key = p_key, receipt_url = p_receipt, message = p_msg, done_at = now() where id = o.id;
+  if p_ok then
+    if o.kind in ('first', 'renew') then
+      update public.subscriptions set period_start = o.period_start, paid_until = o.period_end, auto_renew = true, fail_count = 0, last_error = null,
+        next_plan = null, updated_at = now() where trainer_id = o.trainer_id;
+      update public.profiles set plan = o.plan, sub_until = greatest(coalesce(sub_until, o.period_end + 1), o.period_end + 1) where id = o.trainer_id;
+      if o.kind = 'renew' then perform public.notify_user(o.trainer_id, 'billing', '구독 결제 완료', public.plan_name(o.plan) || ' 등급 ' || to_char(o.amount, 'FM999,999') || '원이 결제됐어요. ' || to_char(o.period_end, 'FMMM.FMDD') || '까지 이용해요.', o.order_id); end if;
+    else
+      update public.profiles set plan = o.plan where id = o.trainer_id;
+      update public.subscriptions set next_plan = null, updated_at = now() where trainer_id = o.trainer_id;
+    end if;
+  elsif o.kind = 'renew' then
+    update public.subscriptions set fail_count = fail_count + 1, last_error = p_msg, updated_at = now() where trainer_id = o.trainer_id returning * into s;
+    n := least(s.fail_count, 2);
+    update public.profiles set sub_until = greatest(coalesce(sub_until, s.paid_until), s.paid_until + 1 + n) where id = o.trainer_id;
+    perform public.notify_user(o.trainer_id, 'billing', '구독 결제 실패',
+      case when s.fail_count >= 3 then '결제가 세 번 안 돼서 구독이 멈췄어요. 사람 아이콘 › 내 구독에서 카드를 바꿔 주세요.'
+        else '결제가 안 됐어요' || coalesce(' (' || p_msg || ')', '') || '. 내일 다시 시도해요. 사람 아이콘 › 내 구독에서 카드를 바꿀 수 있어요.' end, o.order_id);
+  end if;
+  return json_build_object('ok', p_ok);
+end $$;
+
+-- 오늘 정기 결제할 강사: 자동 결제 켜짐, 결제 기간 끝남, 실패 3번 미만, 오늘 이미 실패한 적 없음
+create or replace function public.billing_due() returns setof uuid
+language sql stable security definer set search_path = public as $$
+  select s.trainer_id from public.subscriptions s join public.profiles p on p.id = s.trainer_id
+  where s.auto_renew and s.paid_until < public.kst_today() and s.fail_count < 3 and not p.is_master and p.role = 'trainer'
+    and exists (select 1 from public.billing_keys b where b.trainer_id = s.trainer_id)
+    and not exists (select 1 from public.payments x where x.trainer_id = s.trainer_id and x.kind = 'renew' and x.status in ('failed', 'pending') and (x.created_at at time zone 'Asia/Seoul')::date = public.kst_today());
+$$;
+-- 확인이 안 된 채 10분 넘은 주문 (네트워크 끊김 등)
+create or replace function public.billing_stale() returns setof text
+language sql stable security definer set search_path = public as $$
+  select order_id from public.payments where status = 'pending' and created_at < now() - interval '10 minutes';
+$$;
+
+-- 환불(청약철회): 첫 결제 후 7일 안, 회원을 한 명도 연결하지 않았으면 그 기간 결제(첫 결제 + 등급 올리기) 전액
+create or replace function public.billing_refundable(uid uuid) returns setof public.payments
+language plpgsql stable security definer set search_path = public as $$
+declare f public.payments;
+begin
+  select * into f from public.payments where trainer_id = uid and kind = 'first' and status = 'done' order by id desc limit 1;
+  if f.id is null or f.done_at < now() - interval '7 days' or f.period_end < public.kst_today()
+    or exists (select 1 from public.payments x where x.trainer_id = uid and x.kind = 'renew' and x.status = 'done' and x.id > f.id)
+    or exists (select 1 from public.member_trainers t where t.trainer_id = uid) then raise exception 'no_refund'; end if;
+  return query select * from public.payments x where x.trainer_id = uid and x.status = 'done' and x.id >= f.id order by x.id;
+end $$;
+create or replace function public.refund_ok() returns boolean
+language plpgsql stable security definer set search_path = public as $$
+begin perform public.billing_refundable(auth.uid()); return true; exception when others then return false; end $$;
+create or replace function public.billing_refunded(uid uuid, p_orders text[]) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  perform set_config('app.admin', '1', true);
+  update public.payments set status = 'canceled', message = '7일 안 환불' where trainer_id = uid and order_id = any(p_orders) and status = 'done';
+  update public.subscriptions set auto_renew = false, paid_until = public.kst_today() - 1, period_start = null, next_plan = null, fail_count = 0, updated_at = now() where trainer_id = uid;
+  update public.profiles set sub_until = public.kst_today() - 1 where id = uid;
+end $$;
+
+-- 정기 결제 예약 (Supabase에서 한 번만): select public.billing_schedule('https://<프로젝트>.supabase.co/functions/v1/billing');
+-- 매일 09:00 KST(00:00 UTC)에 Edge Function을 부름. pg_cron · pg_net 확장이 필요해요(Supabase 대시보드 › Database › Extensions).
+create or replace function public.billing_schedule(fn_url text) returns text
+language plpgsql security definer set search_path = public as $$
+begin
+  if not exists (select 1 from pg_extension where extname = 'pg_cron') or not exists (select 1 from pg_extension where extname = 'pg_net') then
+    raise exception 'pg_cron, pg_net 확장을 먼저 켜 주세요';
+  end if;
+  execute format($f$select cron.schedule('crackgym-billing', '0 0 * * *', %L)$f$,
+    format($c$select net.http_post(url := %L, headers := jsonb_build_object('Content-Type', 'application/json', 'x-cron-key', (select v from public.billing_secrets where k = 'cron_key')), body := '{"action":"cron"}'::jsonb, timeout_milliseconds := 300000)$c$, fn_url));
+  return 'ok';
+end $$;
+
+do $$ declare f text; begin
+  foreach f in array array['billing_customer()', 'billing_quote(text)', 'billing_set_auto(boolean)', 'billing_set_next_plan(text)', 'refund_ok()'] loop
+    execute format('revoke all on function public.%s from public, anon', f);
+    execute format('grant execute on function public.%s to authenticated', f);
+  end loop;
+  foreach f in array array['billing_upgrade_amount(uuid, text)', 'billing_cron_ok(text)', 'billing_save_key(uuid, text, text, text)', 'billing_start(uuid, text, text)',
+    'billing_finish(text, boolean, text, text, text)', 'billing_due()', 'billing_stale()', 'billing_refundable(uuid)', 'billing_refunded(uuid, text[])', 'billing_schedule(text)'] loop
+    execute format('revoke all on function public.%s from public, anon, authenticated', f);
+    execute format('grant execute on function public.%s to service_role', f);
+  end loop;
+end $$;
+
+-- ───────── 13. 마스터 지정 (한 번만, 직접 실행) ─────────
 -- 앱에서 가입한 뒤 아래 줄의 이메일을 바꿔 SQL Editor에서 실행하세요.
 --   update public.profiles set is_master = true, role = 'trainer' where id = (select id from auth.users where email = '내이메일@example.com');
+
+-- ───────── 13. 강사 찾기 · 문의 채팅 · 상담 요청 (2026-11-30) ─────────
+-- 강사 프로필(tprofile)에 regions(["서울 강남구", "경기"] = 시·도 전체), services(["diet", ...]), listed(찾기에 보이기) 추가.
+-- 회원은 지역·서비스로 강사를 찾아 1:1 문의(채팅)를 열거나, 상담 요청서를 보내 조건이 맞는 강사들에게 한꺼번에 보냄.
+-- 강사 등급별 1주(월~일, 한국 시간)에 받는 상담 요청서: 베이직 5 · 스탠다드 10 · 프로 무제한. 직접 문의는 세지 않음.
+
+-- 등급별 주간 상담 요청 한도 (null = 무제한)
+create or replace function public.consult_limit(p text) returns int
+language sql immutable as $$
+  select case p when 'basic' then 5 when 'standard' then 10 when 'pro' then null else 0 end;
+$$;
+-- 이번 주 월요일 0시 (한국 시간)
+create or replace function public.kst_week_start() returns timestamptz
+language sql stable as $$ select (date_trunc('week', now() at time zone 'Asia/Seoul')) at time zone 'Asia/Seoul'; $$;
+
+-- 찾기에 보이는 강사: 구독 중(마스터 포함) + 찾기에 보이기 켬
+create or replace function public.listed_trainer(p public.profiles) returns boolean
+language sql stable as $$
+  select (p.role = 'trainer' or p.is_master) and (p.is_master or p.sub_until >= public.kst_today()) and coalesce((p.tprofile->>'listed')::boolean, false);
+$$;
+-- 강사 활동 지역이 검색 지역에 맞는지. sido만 주면 그 시·도의 모든 구역, 강사가 시·도 전체("경기")를 고르면 그 안 모든 구역에 맞음
+create or replace function public.region_match(regions jsonb, sido text, sigungu text) returns boolean
+language sql immutable as $$
+  select coalesce(sido, '') = '' or exists (select 1 from jsonb_array_elements_text(coalesce(regions, '[]'::jsonb)) r(v)
+    where r.v = sido or (coalesce(sigungu, '') = '' and r.v like sido || ' %') or r.v = sido || ' ' || sigungu);
+$$;
+create or replace function public.service_match(services jsonb, want text[]) returns boolean
+language sql immutable as $$
+  select coalesce(cardinality(want), 0) = 0 or exists (select 1 from jsonb_array_elements_text(coalesce(services, '[]'::jsonb)) s(v) where s.v = any(want));
+$$;
+
+-- 강사 찾기: 공개해도 되는 프로필만 돌려줌 (실명·연락처·등급 없음)
+drop function if exists public.find_trainers(text, text, text);
+create or replace function public.find_trainers(sido text default null, sigungu text default null, service text default null)
+returns table (id uuid, name text, nickname text, philosophy text, career text, certs text, regions jsonb, services jsonb)
+language sql stable security definer set search_path = public as $$
+  select p.id, public.tname(p.id), coalesce(p.tprofile->>'nickname', ''), coalesce(p.tprofile->>'philosophy', ''), coalesce(p.tprofile->>'career', ''), coalesce(p.tprofile->>'certs', ''),
+    coalesce(p.tprofile->'regions', '[]'::jsonb), coalesce(p.tprofile->'services', '[]'::jsonb)
+  from public.profiles p
+  where auth.uid() is not null and p.id <> auth.uid() and public.listed_trainer(p)
+    and public.region_match(p.tprofile->'regions', sido, sigungu)
+    and public.service_match(p.tprofile->'services', case when coalesce(service, '') = '' then null else array[service] end)
+  order by public.tname(p.id), p.id
+  limit 100;
+$$;
+
+-- 상담 요청서 (회원 1명 → 조건 맞는 강사 여럿)
+create table if not exists public.consults (
+  id uuid primary key default gen_random_uuid(),
+  member_uid uuid not null references public.profiles(id) on delete cascade,
+  sido text not null default '',
+  sigungu text not null default '',
+  services text[] not null default '{}',
+  memo text not null default '' check (char_length(memo) <= 500),
+  created_at timestamptz not null default now()
+);
+create table if not exists public.consult_targets (
+  consult_id uuid not null references public.consults(id) on delete cascade,
+  trainer_id uuid not null references public.profiles(id) on delete cascade,
+  status text not null default 'pending' check (status in ('pending', 'accepted', 'declined')),
+  created_at timestamptz not null default now(),
+  decided_at timestamptz,
+  primary key (consult_id, trainer_id)
+);
+create index if not exists consult_targets_trainer_idx on public.consult_targets(trainer_id, created_at desc);
+
+-- 1:1 채팅방 (회원 계정 ↔ 강사, 한 쌍에 하나)
+create table if not exists public.chat_rooms (
+  id uuid primary key default gen_random_uuid(),
+  trainer_id uuid not null references public.profiles(id) on delete cascade,
+  member_uid uuid not null references public.profiles(id) on delete cascade,
+  consult_id uuid references public.consults(id) on delete set null,
+  created_at timestamptz not null default now(),
+  last_at timestamptz not null default now(),
+  trainer_read timestamptz not null default now(),
+  member_read timestamptz not null default now(),
+  unique (trainer_id, member_uid)
+);
+create table if not exists public.chat_messages (
+  id bigserial primary key,
+  room_id uuid not null references public.chat_rooms(id) on delete cascade,
+  sender uuid references public.profiles(id) on delete set null,
+  body text not null check (char_length(body) between 1 and 1000),
+  created_at timestamptz not null default now()
+);
+create index if not exists chat_messages_room_idx on public.chat_messages(room_id, id);
+
+create or replace function public.in_room(rid uuid) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.chat_rooms r where r.id = rid and auth.uid() in (r.trainer_id, r.member_uid));
+$$;
+create or replace function public.pname(uid uuid) returns text
+language sql stable security definer set search_path = public as $$
+  select coalesce(nullif(p.display_name, ''), '회원') from public.profiles p where p.id = uid;
+$$;
+
+-- 회원이 강사에게 문의: 채팅방을 열고(이미 있으면 그 방) 방 id를 돌려줌
+create or replace function public.open_chat(tid uuid) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare me public.profiles; t public.profiles; rid uuid;
+begin
+  select * into me from public.profiles where id = auth.uid();
+  if me.id is null then raise exception 'not_signed_in'; end if;
+  if me.role <> 'member' or me.is_master then raise exception 'member_only'; end if;
+  select id into rid from public.chat_rooms where trainer_id = tid and member_uid = me.id;
+  if rid is not null then return rid; end if;
+  select * into t from public.profiles where id = tid;
+  if t.id is null or not (public.listed_trainer(t) or exists (select 1 from public.member_trainers mt join public.members m on m.id = mt.member_id where mt.trainer_id = tid and m.user_id = me.id)) then
+    raise exception 'trainer_not_found';
+  end if;
+  insert into public.chat_rooms (trainer_id, member_uid) values (tid, me.id) returning id into rid;
+  return rid;
+end $$;
+
+-- 메시지 보내기 (상대가 아직 안 읽은 채팅 알림이 있으면 알림은 한 번만)
+create or replace function public.send_chat(rid uuid, msg text) returns bigint
+language plpgsql security definer set search_path = public as $$
+declare r public.chat_rooms; other uuid; mid bigint; first boolean;
+begin
+  select * into r from public.chat_rooms where id = rid;
+  if r.id is null or auth.uid() not in (r.trainer_id, r.member_uid) then raise exception 'not_in_room'; end if;
+  msg := btrim(coalesce(msg, ''));
+  if msg = '' then raise exception 'empty_message'; end if;
+  if char_length(msg) > 1000 then msg := left(msg, 1000); end if;
+  first := not exists (select 1 from public.chat_messages where room_id = rid);
+  insert into public.chat_messages (room_id, sender, body) values (rid, auth.uid(), msg) returning id into mid;
+  if auth.uid() = r.trainer_id then
+    update public.chat_rooms set last_at = now(), trainer_read = now() where id = rid; other := r.member_uid;
+  else
+    update public.chat_rooms set last_at = now(), member_read = now() where id = rid; other := r.trainer_id;
+  end if;
+  if not exists (select 1 from public.notifications n where n.user_id = other and n.kind = 'chat' and n.ref = rid::text and not n.read) then
+    perform public.notify_user(other, 'chat', case when first and auth.uid() = r.member_uid then '새 문의' else '새 메시지' end,
+      case when auth.uid() = r.trainer_id then public.tname(auth.uid()) || ' 강사: ' else public.pname(auth.uid()) || ' 회원: ' end || left(msg, 60), rid::text);
+  end if;
+  return mid;
+end $$;
+
+create or replace function public.read_chat(rid uuid) returns void
+language sql security definer set search_path = public as $$
+  update public.chat_rooms set trainer_read = case when trainer_id = auth.uid() then now() else trainer_read end,
+    member_read = case when member_uid = auth.uid() then now() else member_read end
+  where id = rid and auth.uid() in (trainer_id, member_uid);
+  update public.notifications set read = true where user_id = auth.uid() and kind = 'chat' and ref = rid::text;
+$$;
+
+-- 내 채팅 목록: 상대 이름 · 마지막 메시지 · 안 읽은 수
+drop function if exists public.my_chats();
+create or replace function public.my_chats()
+returns table (id uuid, trainer_id uuid, member_uid uuid, other_name text, last_body text, last_at timestamptz, unread int, from_consult boolean)
+language sql stable security definer set search_path = public as $$
+  select r.id, r.trainer_id, r.member_uid,
+    case when r.trainer_id = auth.uid() then public.pname(r.member_uid) else public.tname(r.trainer_id) end,
+    coalesce((select m.body from public.chat_messages m where m.room_id = r.id order by m.id desc limit 1), ''),
+    r.last_at,
+    (select count(*)::int from public.chat_messages m where m.room_id = r.id and m.sender is distinct from auth.uid()
+      and m.created_at > case when r.trainer_id = auth.uid() then r.trainer_read else r.member_read end),
+    r.consult_id is not null
+  from public.chat_rooms r where auth.uid() in (r.trainer_id, r.member_uid)
+    and (r.member_uid = auth.uid() or exists (select 1 from public.chat_messages m where m.room_id = r.id))   -- 강사에겐 첫 메시지가 온 방만
+  order by r.last_at desc;
+$$;
+
+-- 상담 요청 보내기: 회원은 하루 한 번. 지역·서비스가 맞고 이번 주 한도가 남은 강사에게만 감
+drop function if exists public.send_consult(text, text, text[], text);
+create or replace function public.send_consult(sido text, sigungu text, services text[], memo text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare me public.profiles; cid uuid; matched int := 0; sent int := 0; t public.profiles; lim int;
+begin
+  select * into me from public.profiles where id = auth.uid();
+  if me.id is null then raise exception 'not_signed_in'; end if;
+  if me.role <> 'member' or me.is_master then raise exception 'member_only'; end if;
+  if coalesce(sido, '') = '' then raise exception 'region_required'; end if;
+  if exists (select 1 from public.consults c where c.member_uid = me.id and (c.created_at at time zone 'Asia/Seoul')::date = public.kst_today()) then
+    raise exception 'consult_daily';
+  end if;
+  insert into public.consults (member_uid, sido, sigungu, services, memo)
+    values (me.id, sido, coalesce(sigungu, ''), coalesce(services, '{}'), left(btrim(coalesce(memo, '')), 500)) returning id into cid;
+  for t in select p.* from public.profiles p where p.id <> me.id and public.listed_trainer(p)
+      and public.region_match(p.tprofile->'regions', sido, sigungu) and public.service_match(p.tprofile->'services', services)
+      order by random() loop
+    matched := matched + 1;
+    lim := case when t.is_master then null else public.consult_limit(t.plan) end;
+    if lim is not null and (select count(*) from public.consult_targets ct where ct.trainer_id = t.id and ct.created_at >= public.kst_week_start()) >= lim then continue; end if;
+    insert into public.consult_targets (consult_id, trainer_id) values (cid, t.id);
+    perform public.notify_user(t.id, 'consult', '새 상담 요청', coalesce(nullif(me.display_name, ''), '회원') || ' 회원 · ' || btrim(sido || ' ' || coalesce(sigungu, '')), cid::text);
+    sent := sent + 1;
+  end loop;
+  if sent = 0 then delete from public.consults where id = cid; end if;   -- 아무에게도 안 갔으면 오늘 횟수에 안 셈
+  return jsonb_build_object('sent', sent, 'matched', matched);
+end $$;
+
+-- 강사가 받은 상담 요청서 (이번 주 받은 수·한도 포함)
+drop function if exists public.consult_inbox();
+create or replace function public.consult_inbox()
+returns table (consult_id uuid, member_name text, sido text, sigungu text, services text[], memo text, status text, created_at timestamptz, room_id uuid)
+language sql stable security definer set search_path = public as $$
+  select c.id, public.pname(c.member_uid), c.sido, c.sigungu, c.services, c.memo, ct.status, ct.created_at,
+    (select r.id from public.chat_rooms r where r.trainer_id = ct.trainer_id and r.member_uid = c.member_uid)
+  from public.consult_targets ct join public.consults c on c.id = ct.consult_id
+  where ct.trainer_id = auth.uid()
+  order by ct.created_at desc limit 100;
+$$;
+create or replace function public.consult_quota() returns jsonb
+language sql stable security definer set search_path = public as $$
+  select jsonb_build_object('used', (select count(*) from public.consult_targets ct where ct.trainer_id = p.id and ct.created_at >= public.kst_week_start()),
+    'limit', case when p.is_master then null else public.consult_limit(p.plan) end)
+  from public.profiles p where p.id = auth.uid();
+$$;
+-- 회원이 보낸 상담 요청서 (보낸 강사 수 · 상담 시작한 강사 수)
+drop function if exists public.my_consults();
+create or replace function public.my_consults()
+returns table (id uuid, sido text, sigungu text, services text[], memo text, created_at timestamptz, sent int, accepted int)
+language sql stable security definer set search_path = public as $$
+  select c.id, c.sido, c.sigungu, c.services, c.memo, c.created_at,
+    (select count(*)::int from public.consult_targets ct where ct.consult_id = c.id),
+    (select count(*)::int from public.consult_targets ct where ct.consult_id = c.id and ct.status = 'accepted')
+  from public.consults c where c.member_uid = auth.uid() order by c.created_at desc limit 30;
+$$;
+
+-- 강사가 상담 요청서에 답함: 상담 시작이면 채팅방을 열고 요청 내용을 첫 메시지로
+create or replace function public.decide_consult(cid uuid, ok boolean) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare ct public.consult_targets; c public.consults; rid uuid; snames text;
+begin
+  select * into ct from public.consult_targets where consult_id = cid and trainer_id = auth.uid();
+  if ct.consult_id is null then raise exception 'not_found'; end if;
+  if not public.is_active_trainer() then raise exception 'trainer_inactive'; end if;
+  select * into c from public.consults where id = cid;
+  if not ok then
+    update public.consult_targets set status = 'declined', decided_at = now() where consult_id = cid and trainer_id = auth.uid() and status = 'pending';
+    return null;
+  end if;
+  update public.consult_targets set status = 'accepted', decided_at = coalesce(decided_at, now()) where consult_id = cid and trainer_id = auth.uid();
+  select id into rid from public.chat_rooms where trainer_id = auth.uid() and member_uid = c.member_uid;
+  if rid is null then
+    insert into public.chat_rooms (trainer_id, member_uid, consult_id) values (auth.uid(), c.member_uid, cid) returning id into rid;
+    insert into public.chat_messages (room_id, sender, body) values (rid, c.member_uid,
+      '[상담 요청] ' || btrim(c.sido || ' ' || c.sigungu) || case when cardinality(c.services) > 0 then ' · ' || array_length(c.services, 1) || '개 서비스' else '' end
+      || case when c.memo <> '' then E'\n' || c.memo else '' end);
+    perform public.notify_user(c.member_uid, 'chat', '상담 시작', public.tname(auth.uid()) || ' 강사가 상담 요청에 답했어요. 채팅으로 이야기해 보세요.', rid::text);
+  end if;
+  return rid;
+end $$;
+
+-- 접근 규칙: 채팅 메시지는 방 참여자만 읽음. 쓰기·방 만들기·요청서는 위 함수로만
+grant select, insert, update, delete on public.consults, public.consult_targets, public.chat_rooms, public.chat_messages to authenticated;
+grant usage, select on sequence public.chat_messages_id_seq to authenticated;
+alter table public.consults enable row level security;
+alter table public.consult_targets enable row level security;
+alter table public.chat_rooms enable row level security;
+alter table public.chat_messages enable row level security;
+drop policy if exists consults_select on public.consults;
+create policy consults_select on public.consults for select to authenticated using (member_uid = auth.uid());
+drop policy if exists consult_targets_select on public.consult_targets;
+create policy consult_targets_select on public.consult_targets for select to authenticated using (trainer_id = auth.uid());
+drop policy if exists chat_rooms_select on public.chat_rooms;
+create policy chat_rooms_select on public.chat_rooms for select to authenticated using (auth.uid() in (trainer_id, member_uid));
+drop policy if exists chat_messages_select on public.chat_messages;
+create policy chat_messages_select on public.chat_messages for select to authenticated using (public.in_room(room_id));
+do $$ declare f text; begin
+  foreach f in array array['find_trainers(text, text, text)', 'open_chat(uuid)', 'send_chat(uuid, text)', 'read_chat(uuid)', 'my_chats()',
+    'send_consult(text, text, text[], text)', 'consult_inbox()', 'consult_quota()', 'my_consults()', 'decide_consult(uuid, boolean)'] loop
+    execute format('revoke all on function public.%s from public, anon', f);
+    execute format('grant execute on function public.%s to authenticated', f);
+  end loop;
+end $$;
