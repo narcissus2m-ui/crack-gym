@@ -1,0 +1,13 @@
+{
+  "appId": "com.crackgym.app",
+  "appName": "Crack GYM",
+  "webDir": "www",
+  "backgroundColor": "#0F1214",
+  "android": { "backgroundColor": "#0F1214" },
+  "ios": { "backgroundColor": "#0F1214", "contentInset": "never" },
+  "plugins": {
+    "SplashScreen": { "launchShowDuration": 600, "backgroundColor": "#0F1214", "showSpinner": false },
+    "StatusBar": { "style": "DARK", "backgroundColor": "#0F1214", "overlaysWebView": true },
+    "FirebaseMessaging": { "presentationOptions": ["badge", "sound", "alert"] }
+  }
+}

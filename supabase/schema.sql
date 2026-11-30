@@ -1321,3 +1321,120 @@ do $$ declare f text; begin
     execute format('grant execute on function public.%s to authenticated', f);
   end loop;
 end $$;
+
+-- ───────── 14. 앱 안에서 계정 삭제 (2026-11-30, 애플·구글 스토어 필수) ─────────
+-- 본인만, 마스터는 못 지움. 결제 기록은 전자상거래법에 따라 5년 보관하려고 계정과 떼어 payments_archive에 옮김(앱에서는 못 읽음).
+-- 강사: 연결된 회원에게 알리고, 앞으로의 일정·대기 요청을 지우고, 계정 없는 회원 기록 중 다른 강사가 없는 것은 지움.
+-- 회원: 연결된 강사가 없으면 내 기록을 모두 지우고, 있으면 계정 연결만 끊어 강사의 회원 기록으로 남김(강사에게 알림).
+create table if not exists public.payments_archive (
+  id bigint primary key, trainer_id uuid, email text, order_id text, kind text, plan text, amount int,
+  period_start date, period_end date, status text, payment_key text, receipt_url text,
+  created_at timestamptz, done_at timestamptz, archived_at timestamptz not null default now()
+);
+alter table public.payments_archive enable row level security;
+revoke all on public.payments_archive from anon, authenticated;
+
+create or replace function public.delete_my_account() returns void
+language plpgsql security definer set search_path = public as $$
+declare uid uuid := auth.uid(); me public.profiles; r record; nm text;
+begin
+  if uid is null then raise exception 'not_signed_in'; end if;
+  select * into me from public.profiles where id = uid;
+  if me.is_master then raise exception 'master_cannot_delete'; end if;
+  perform set_config('app.admin', '1', true);
+  insert into public.payments_archive (id, trainer_id, email, order_id, kind, plan, amount, period_start, period_end, status, payment_key, receipt_url, created_at, done_at)
+    select p.id, p.trainer_id, (select email from auth.users where id = uid), p.order_id, p.kind, p.plan, p.amount, p.period_start, p.period_end, p.status, p.payment_key, p.receipt_url, p.created_at, p.done_at
+    from public.payments p where p.trainer_id = uid on conflict (id) do nothing;
+  -- 강사로서 연결된 회원 정리
+  nm := public.tname(uid);
+  for r in select t.member_id from public.member_trainers t where t.trainer_id = uid loop
+    perform public.notify_member(r.member_id, 'unlink', '강사 연결 끊김', nm || ' 강사가 계정을 삭제해서 연결이 끊겼어요. 지금까지의 기록은 그대로 남아요.', r.member_id);
+    delete from public.schedules where member_id = r.member_id and trainer_id = uid and starts_at > now();
+    delete from public.requests where member_id = r.member_id and trainer_id = uid and status = 'pending';
+  end loop;
+  delete from public.member_trainers where trainer_id = uid;
+  delete from public.members m where m.user_id is null and m.trainer_id = uid and not exists (select 1 from public.member_trainers t where t.member_id = m.id);
+  -- 회원 본인 기록
+  for r in select m.id from public.members m where m.user_id = uid loop
+    if exists (select 1 from public.member_trainers t where t.member_id = r.id) then
+      perform public.notify_trainers(r.id, 'unlink', '회원 계정 삭제', public.mname(r.id) || ' 회원이 앱 계정을 삭제했어요. 회원 기록은 강사님 목록에 그대로 남아요.', r.id);
+      update public.members set user_id = null, updated_at = now() where id = r.id;
+    else
+      delete from public.members where id = r.id;
+    end if;
+  end loop;
+  delete from auth.users where id = uid;   -- 프로필·알림·구독·채팅 등은 연결된 표에서 함께 지워짐
+  perform set_config('app.admin', '', true);
+end $$;
+revoke all on function public.delete_my_account() from public, anon;
+grant execute on function public.delete_my_account() to authenticated;
+
+-- ───────── 15. 푸시 알림 (스토어 앱, 2026-11-30) ─────────
+-- 앱이 Firebase 메시징 기기 토큰을 save_push_token()으로 저장 → 알림(notifications)이 생기면 트리거가 Edge Function(push)을 부름 → FCM으로 휴대폰에 보냄.
+-- 켜기(Supabase에서 한 번만, pg_net 확장 필요): select public.push_setup('https://<프로젝트>.supabase.co/functions/v1/push');
+-- 설정 전이나 pg_net이 없으면 아무것도 하지 않음(앱 안 알림은 그대로).
+create table if not exists public.push_tokens (
+  token text primary key,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  platform text not null default '',
+  updated_at timestamptz not null default now()
+);
+create index if not exists push_tokens_user_idx on public.push_tokens(user_id);
+alter table public.push_tokens enable row level security;
+revoke all on public.push_tokens from anon, authenticated;
+create table if not exists public.push_config (k text primary key, v text not null);
+alter table public.push_config enable row level security;
+revoke all on public.push_config from anon, authenticated;
+insert into public.push_config (k, v) values ('key', encode(gen_random_bytes(24), 'hex')) on conflict (k) do nothing;
+
+-- 한 기기 토큰은 지금 로그인한 사람 한 명에게만
+create or replace function public.save_push_token(tok text, plat text default '') returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is null then raise exception 'not_signed_in'; end if;
+  if coalesce(length(tok), 0) not between 20 and 4096 then raise exception 'bad_token'; end if;
+  insert into public.push_tokens (token, user_id, platform, updated_at) values (tok, auth.uid(), left(coalesce(plat, ''), 16), now())
+  on conflict (token) do update set user_id = excluded.user_id, platform = excluded.platform, updated_at = now();
+end $$;
+create or replace function public.drop_push_token(tok text) returns void
+language sql security definer set search_path = public as $$
+  delete from public.push_tokens where token = tok and user_id = auth.uid();
+$$;
+create or replace function public.push_setup(fn_url text) returns text
+language plpgsql security definer set search_path = public as $$
+begin
+  if not exists (select 1 from pg_extension where extname = 'pg_net') then raise exception 'pg_net 확장을 먼저 켜 주세요'; end if;
+  insert into public.push_config (k, v) values ('url', fn_url) on conflict (k) do update set v = excluded.v;
+  return 'ok';
+end $$;
+create or replace function public.push_key_ok(k text) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.push_config where push_config.k = 'key' and v = push_key_ok.k);
+$$;
+create or replace function public.notification_push() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare u text; k text;
+begin
+  select v into u from public.push_config where push_config.k = 'url';
+  if u is null or not exists (select 1 from public.push_tokens where user_id = new.user_id)
+     or not exists (select 1 from pg_extension where extname = 'pg_net') then return new; end if;
+  select v into k from public.push_config where push_config.k = 'key';
+  begin
+    execute 'select net.http_post(url := $1, headers := $2, body := $3, timeout_milliseconds := 10000)'
+      using u, jsonb_build_object('Content-Type', 'application/json', 'x-push-key', k), jsonb_build_object('id', new.id);
+  exception when others then null;   -- 푸시가 안 돼도 알림 저장은 그대로
+  end;
+  return new;
+end $$;
+drop trigger if exists notifications_push on public.notifications;
+create trigger notifications_push after insert on public.notifications for each row execute function public.notification_push();
+do $$ declare f text; begin
+  foreach f in array array['save_push_token(text, text)', 'drop_push_token(text)'] loop
+    execute format('revoke all on function public.%s from public, anon', f);
+    execute format('grant execute on function public.%s to authenticated', f);
+  end loop;
+  foreach f in array array['push_setup(text)', 'push_key_ok(text)', 'notification_push()'] loop
+    execute format('revoke all on function public.%s from public, anon, authenticated', f);
+  end loop;
+  execute 'grant execute on function public.push_key_ok(text) to service_role';
+end $$;

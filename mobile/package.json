@@ -1,0 +1,22 @@
+{
+  "name": "crackgym-mobile",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "prepare-web": "node prepare.mjs",
+    "sync": "node prepare.mjs && npx cap sync"
+  },
+  "dependencies": {
+    "@capacitor-firebase/messaging": "8.6.0",
+    "@capacitor/android": "8.6.3",
+    "@capacitor/core": "8.6.3",
+    "@capacitor/ios": "8.6.3",
+    "@capacitor/splash-screen": "8.0.2",
+    "@capacitor/status-bar": "8.0.4",
+    "firebase": "12.19.0"
+  },
+  "devDependencies": {
+    "@capacitor/assets": "4.0.0",
+    "@capacitor/cli": "8.6.3"
+  }
+}

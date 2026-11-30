@@ -373,6 +373,33 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 const CFG_KEY = KEY + ".server", LOCAL_ONLY_KEY = KEY + ".localOnly", ACTIVE_KEY = KEY + ".active", UPLOADED_KEY = KEY + ".uploaded";
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
 const lsSet = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} };
+/* 스토어 앱(Capacitor로 감싼 안드로이드·iOS 앱)인지. 스토어 앱에서는 결제·가격·결제 안내를 보이지 않음(애플 3.1.3(f) 무료 독립 앱).
+   강사 구독은 웹사이트에서만 결제. 안내서·약관은 웹 주소로 열어 휴대폰 브라우저에서 보임 */
+const STORE_APP = typeof window !== "undefined" && !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+const WEB_BASE = "https://narcissus2m-ui.github.io/tempt-fit/";
+const webUrl = (p) => (STORE_APP ? WEB_BASE + p : p);
+const UPGRADE_HINT = STORE_APP ? "" : " 사람 아이콘 › 내 구독에서 등급을 올려 주세요.";
+/* 푸시 알림 (스토어 앱만): Firebase 메시징으로 기기 토큰을 받아 서버 push_tokens에 저장. 알림이 생기면 서버(push 함수)가 보냄 */
+const PUSH_KEY = KEY + ".push";
+let fcmPlugin = null;
+const fcm = () => (STORE_APP && window.Capacitor.registerPlugin ? (fcmPlugin = fcmPlugin || window.Capacitor.registerPlugin("FirebaseMessaging")) : null);
+async function pushOn(sb, onTap, onArrive) {
+  const m = fcm(); if (!m || !sb) return;
+  try {
+    let p = await m.checkPermissions();
+    if (p.receive === "prompt" || p.receive === "prompt-with-rationale") p = await m.requestPermissions();
+    if (p.receive !== "granted") return;
+    const { token } = await m.getToken();
+    if (token) { await sb.rpc("save_push_token", { tok: token, plat: window.Capacitor.getPlatform ? window.Capacitor.getPlatform() : "" }); lsSet(PUSH_KEY, token); }
+    if (!pushOn.bound) {
+      pushOn.bound = true;
+      m.addListener("notificationActionPerformed", () => onTap && onTap());
+      m.addListener("notificationReceived", () => onArrive && onArrive());
+      m.addListener("tokenReceived", (e) => { if (e && e.token) { lsSet(PUSH_KEY, e.token); sb.rpc("save_push_token", { tok: e.token, plat: window.Capacitor.getPlatform ? window.Capacitor.getPlatform() : "" }); } });
+    }
+  } catch (e) {}
+}
+async function pushOff(sb) { const t = lsGet(PUSH_KEY); if (!t || !sb || !STORE_APP) return; try { await sb.rpc("drop_push_token", { tok: t }); } catch (e) {} lsSet(PUSH_KEY, null); }
 function serverCfg() {
   try { const c = JSON.parse(lsGet(CFG_KEY) || "null"); if (c && c.url && c.key) return c; } catch (e) {}
   return SUPABASE_URL && SUPABASE_ANON_KEY ? { url: SUPABASE_URL, key: SUPABASE_ANON_KEY, builtIn: true } : null;
@@ -425,7 +452,8 @@ function errMsg(e) {
   if (/not_in_room/.test(s)) return "이 채팅방에 들어갈 수 없어요.";
   if (/empty_message/.test(s)) return "메시지를 입력하세요.";
   if (/trainer_inactive/.test(s)) return "구독 중인 강사만 상담을 시작할 수 있어요.";
-  if (/member_limit/.test(s)) return "구독 등급의 회원 수 한도를 넘었어요. 사람 아이콘 › 내 구독에서 등급을 올려 주세요.";
+  if (/member_limit/.test(s)) return "구독 등급의 회원 수 한도를 넘었어요." + UPGRADE_HINT;
+  if (/master_cannot_delete/.test(s)) return "마스터 계정은 앱에서 지울 수 없어요.";
   if (/not_linked/.test(s)) return "연결된 회원·강사만 할 수 있어요.";
   if (/duplicate key|already pending|unique/i.test(s)) return "이미 보낸 요청이 있어요.";
   if (/not_pending|already_decided/.test(s)) return "이미 처리된 요청이에요.";
@@ -678,7 +706,7 @@ function MemberListView({ onPick, onEdit, onAdd }) {
   const q = useMemberQuota();
   return (
     <Card title={`회원 목록 · ${db.members.length}명`} right={onAdd && <button className="btn small" aria-label="회원 추가" onClick={onAdd}>+ 회원 추가</button>}>
-      {q && q.plan && <p className={"small" + (q.full ? " warn" : " muted")} id="quota">{q.plan.name} 등급 · <QuotaText q={q} />{q.full ? " · 더 등록하려면 사람 아이콘 › 내 구독에서 등급을 올려 주세요." : ""}</p>}
+      {q && q.plan && <p className={"small" + (q.full ? " warn" : " muted")} id="quota">{q.plan.name} 등급 · <QuotaText q={q} />{q.full ? (STORE_APP ? " · 한도가 다 찼어요." : " · 더 등록하려면 사람 아이콘 › 내 구독에서 등급을 올려 주세요.") : ""}</p>}
       <p className="small muted" id="ml-cur">{cur ? <>지금 선택: <b className="gold">{cur.name || "(이름 없음)"}</b> · 홈·운동·영양·분석 탭이 이 회원 기준으로 바뀌어요.</> : "회원을 선택하면 모든 탭이 그 회원 기준으로 바뀌어요."}</p>
       <MemberBrowser onPick={onPick} onEdit={onEdit} />
     </Card>
@@ -742,7 +770,7 @@ function ServerSettings({ cfg, onSave }) {
 }
 function atobSafe(s) { try { return atob((s || "").replace(/-/g, "+").replace(/_/g, "/")); } catch (e) { return ""; } }
 
-function AccountSheet({ onClose, cfg, saveCfg, srv, sync, flush, local, goLogin, logout, localData, importLocal }) {
+function AccountSheet({ onClose, cfg, saveCfg, srv, sync, flush, local, goLogin, logout, deleted, localData, importLocal }) {
   const [showCfg, setShowCfg] = useState(!cfg);
   return (
     <div className="sheet" role="dialog" aria-modal="true">
@@ -762,11 +790,11 @@ function AccountSheet({ onClose, cfg, saveCfg, srv, sync, flush, local, goLogin,
         </Card>}
         {srv && <Card title="사용법 안내서">
           <div className="row wrap" id="acct-guide">
-            {srv.profile.role === "member" ? <a className="btn small" href="guide/member.html" target="_blank" rel="noopener">회원용 안내서 열기</a> : <>
+            {srv.profile.role === "member" || STORE_APP ? <a className="btn small" href={webUrl("guide/member.html")} target="_blank" rel="noopener">회원용 안내서 열기</a> : <>
               <a className="btn small" href="guide/trainer.html" target="_blank" rel="noopener">강사용 안내서 열기</a>
               <a className="btn ghost small" href="guide/member.html" target="_blank" rel="noopener">회원용 안내서</a></>}
           </div>
-          <div className="row wrap" style={{ marginTop: 8 }}><a id="acct-glossary" className="btn ghost small" href="guide/glossary.html" target="_blank" rel="noopener">용어집 · RIR, 1RM, 기초대사량 등</a></div>
+          <div className="row wrap" style={{ marginTop: 8 }}><a id="acct-glossary" className="btn ghost small" href={webUrl("guide/glossary.html")} target="_blank" rel="noopener">용어집 · RIR, 1RM, 기초대사량 등</a></div>
           <p className="small muted">{srv.profile.role === "member" ? "가입, 강사 연결, 일정·과제, 기록 보기·남기기를 순서대로 설명해요." : "회원 등록·초대 코드, 수업 개설, 일정, 과제, 운동 기록을 설명해요. 회원에게 보여 줄 회원용 안내서도 있어요."} 앱에서 점선 밑줄이 있는 용어는 누르면 짧은 설명이 떠요.</p>
         </Card>}
         {srv && srv.profile.role === "trainer" && <TrainerPlanCard />}
@@ -775,12 +803,52 @@ function AccountSheet({ onClose, cfg, saveCfg, srv, sync, flush, local, goLogin,
           <p className="small">로그인 전에 이 기기에 저장한 회원 {localData.members.length}명(인바디 {localData.measurements.length}회, 운동 {localData.sessions.length}회)이 있습니다. 서버로 옮기면 다른 기기에서도 보입니다.</p>
           <button className="btn" onClick={importLocal}>서버로 올리기</button>
         </Card>}
-        <Card title="서버 설정" right={cfg ? <span className="pill ok">설정됨</span> : <span className="pill">없음</span>} onClick={showCfg ? undefined : () => setShowCfg(true)}>
+        {srv && <DeleteAccountCard srv={srv} deleted={deleted} />}
+        {STORE_APP && <p className="small muted center"><LegalLinks id="acct-legal" keys={["terms", "privacy"]} /></p>}
+        {!STORE_APP && <Card title="서버 설정" right={cfg ? <span className="pill ok">설정됨</span> : <span className="pill">없음</span>} onClick={showCfg ? undefined : () => setShowCfg(true)}>
           {showCfg ? <ServerSettings cfg={cfg} onSave={saveCfg} /> : <p className="small muted">{cfg.url} · 바꾸려면 누르세요</p>}
-        </Card>
+        </Card>}
       </div></div>
     </div>
   );
+}
+
+/* 계정 삭제 (애플·구글 스토어 필수). 서버 delete_my_account()가 본인 계정과 기록을 정리 */
+function DeleteAccountCard({ srv, deleted }) {
+  const [open, setOpen] = useState(false), [word, setWord] = useState(""), [busy, setBusy] = useState(false), [msg, setMsg] = useState("");
+  const trainer = srv.profile.role === "trainer";
+  if (srv.master) return null;
+  const go = async () => {
+    setBusy(true); setMsg("");
+    const { error } = await srv.sb.rpc("delete_my_account");
+    setBusy(false);
+    if (error) { setMsg(errMsg(error)); return; }
+    deleted && deleted();
+  };
+  return (
+    <Card title="계정 삭제">
+      {!open ? <><p className="small muted">계정과 개인 기록을 지우고 Crack GYM을 그만 써요.</p>
+        <button className="btn ghost small" id="acct-del" onClick={() => setOpen(true)}>계정 삭제하기</button></> :
+      <div className="stack" id="acct-del-ask">
+        <ul className="small dellist">
+          <li>로그인 계정, 프로필, 알림, 채팅방이 지워져요.</li>
+          {trainer ? <>
+            <li>연결된 회원에게 알림이 가고, 앞으로 잡힌 수업과 대기 중인 요청이 지워져요.</li>
+            <li>앱 계정이 없는 회원 기록은 함께 지워져요. 회원 본인 계정이 있는 기록은 회원에게 남아요.</li>
+            <li>구독 중이면 자동 결제가 멈추고 남은 기간도 함께 사라져요. 결제 기록만 법에 따라 5년 보관해요.</li>
+          </> : <>
+            <li>연결된 강사가 없으면 인바디·운동 기록이 모두 지워져요.</li>
+            <li>연결된 강사가 있으면 그 강사의 회원 기록으로만 남고, 내 계정과는 끊어져요.</li>
+          </>}
+          <li>지운 계정은 되살릴 수 없어요.</li>
+        </ul>
+        <label className="small" htmlFor="acct-del-word">계속하려면 <b>삭제</b>라고 적어 주세요.</label>
+        <input id="acct-del-word" value={word} onChange={(e) => setWord(e.target.value)} autoComplete="off" />
+        <div className="row wrap"><button className="btn danger small" id="acct-del-ok" disabled={busy || word.trim() !== "삭제"} onClick={go}>{busy ? "지우는 중…" : "계정 영구 삭제"}</button>
+          <button className="btn ghost small" disabled={busy} onClick={() => { setOpen(false); setWord(""); }}>취소</button></div>
+        {msg && <p className="small errtxt" role="status">{msg}</p>}
+      </div>}
+    </Card>);
 }
 
 /* ───────── UI 기본 요소 ───────── */
@@ -3085,7 +3153,7 @@ function InboxTab() {
     <div className="stack" id="inbox">
       {!tp.listed && <Card title="강사 찾기에 아직 안 보여요"><p className="small">사람 아이콘 › 강사 프로필에서 활동 지역·전문 서비스를 넣고 "강사 찾기에 내 프로필 보이기"를 켜면 회원 검색과 상담 요청서를 받을 수 있어요.</p></Card>}
       <Card title="받은 상담 요청" right={quota && <span className="small nw" id="consult-quota">이번 주 <b>{used}</b>{lim == null ? "건 (무제한)" : ` / ${lim}건`}</span>}>
-        {lim != null && used >= lim && <p className="small warn" id="consult-full">이번 주에 받을 수 있는 상담 요청을 다 받았어요. 다음 주 월요일에 다시 받거나, 내 구독에서 등급을 올리면 더 받을 수 있어요.</p>}
+        {lim != null && used >= lim && <p className="small warn" id="consult-full">이번 주에 받을 수 있는 상담 요청을 다 받았어요. 다음 주 월요일에 다시 받을 수 있어요.{STORE_APP ? "" : " 내 구독에서 등급을 올리면 더 받을 수 있어요."}</p>}
         {!list ? <p className="small muted">불러오는 중…</p> : !list.length ? <p className="small muted">아직 받은 상담 요청이 없어요. 회원이 내 지역·서비스로 요청서를 보내면 여기에 와요.</p>
           : <ul className="clist" id="consult-list">{pending.map(row)}{done.slice(0, 10).map(row)}</ul>}
       </Card>
@@ -3158,7 +3226,7 @@ function MasterTab() {
           {!t.master && <span className="row nowrap"><select aria-label="등급" className="plansel" value={tplan[t.id] || t.plan || "standard"} onChange={(e) => setTplan({ ...tplan, [t.id]: e.target.value })}>{PLANS.map((p) => <option key={p.id} value={p.id}>{p.name} {p.limit == null ? "무제한" : p.limit + "명"}</option>)}</select>
             <button className="btn small" disabled={busy} onClick={() => setSub(t.id, plusMonth(t.subUntil), tplan[t.id] || t.plan || "standard")}>+1개월</button>{t.subUntil && <button className="btn ghost small" disabled={busy} onClick={() => setSub(t.id, null)}>해제</button>}</span>}
         </li>; })}</ul>
-        <p className="small muted">구독하지 않은 강사는 가입만 되고, 잠금 화면에서 등급을 골라 구독 신청을 보내요. 등급을 고르고 +1개월을 누르면 바로 열려요. 등급: 베이직 9,000원 15명 · 스탠다드 15,000원 30명 · 프로 23,800원 무제한. 회원은 무료.</p>
+        <p className="small muted">구독하지 않은 강사는 가입만 되고 강사 기능이 잠겨요. 등급을 고르고 +1개월을 누르면 바로 열려요.{STORE_APP ? "" : " 등급: 베이직 9,000원 15명 · 스탠다드 15,000원 30명 · 프로 23,800원 무제한."} 회원은 무료.</p>
       </Card>
       <Card title={`회원 계정 · ${members.length}명`} right={<span className="muted small">무료</span>}>
         <input className="search" type="search" placeholder="이름 검색" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -3239,7 +3307,7 @@ const billingOn = () => !!tossKey();
 // 판매자 정보: 사업자등록·통신판매업 신고 뒤 채워 주세요 (빈칸이면 "등록 중"으로 보여요). 약관 페이지(docs/legal)도 같이
 const BIZ = { name: "", owner: "", regNo: "", mailOrder: "", addr: "", tel: "", email: "" };
 const LEGAL = [["terms", "이용약관"], ["refund", "환불 정책"], ["privacy", "개인정보처리방침"]];
-const LegalLinks = ({ id }) => <span className="legal" id={id}>{LEGAL.map(([k, l], i) => <React.Fragment key={k}>{i > 0 && " · "}<a href={`legal/${k}.html`} target="_blank" rel="noopener" className="nw">{l}</a></React.Fragment>)}</span>;
+const LegalLinks = ({ id, keys }) => <span className="legal" id={id}>{LEGAL.filter(([k]) => !keys || keys.includes(k)).map(([k, l], i) => <React.Fragment key={k}>{i > 0 && " · "}<a href={webUrl(`legal/${k}.html`)} target="_blank" rel="noopener" className="nw">{l}</a></React.Fragment>)}</span>;
 function BizInfo() {
   const v = (x) => x || "등록 중";
   return <p className="small muted bizinfo" id="biz-info">
@@ -3315,6 +3383,7 @@ function AgreeBox({ on, set, plan }) {
 /* 강사 잠금: 구독 전에는 이 화면만 */
 function TrainerLock() {
   const { srv } = useStore();
+  if (STORE_APP) return <StoreLock srv={srv} />;
   const [busy, setBusy] = useState(false), [msg, setMsg] = useState(""), [plan, setPlan] = useState(srv.profile.plan || "standard"), [agree, setAgree] = useState(false);
   const s = subState(srv.profile.sub_until);
   const bill = srv.profile.billing;
@@ -3363,6 +3432,31 @@ function TrainerLock() {
   );
 }
 
+/* 스토어 앱의 잠금 화면: 가격·결제·결제 안내 없이 상태만 */
+function StoreLock({ srv }) {
+  const [busy, setBusy] = useState(false), [msg, setMsg] = useState("");
+  const s = subState(srv.profile.sub_until);
+  const check = async () => { setBusy(true); await srv.reload(); setBusy(false); setMsg("아직 열리지 않았어요. 열리면 이 화면이 바로 사라져요."); };
+  return (
+    <div className="stack lockwrap" id="trainer-lock">
+      <div className="lockicon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2" /><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3M12 14.5v2.5" /></svg></div>
+      <Card title="강사 기능이 아직 열리지 않았어요" tone="feature">
+        <p className="small" id="store-lock-line">{srv.profile.sub_until && !s.on ? `이 계정의 이용 기간이 ${s.label.replace("만료 · ", "")}에 끝났어요.` : "이 계정에는 아직 이용 중인 강사 등급이 없어요."}</p>
+        <ul className="lockfeat small">
+          <li>회원 등록 · 초대 코드로 회원과 연결</li>
+          <li>수업 개설 · 세션 자동 소진</li>
+          <li>일정 일간·주간·월간 · 여러 날 한꺼번에 잡기</li>
+          <li>회원 요청 승인 · 과제 주기와 도장</li>
+        </ul>
+        <p className="small muted">회원은 Crack GYM을 무료로 써요.</p>
+        <button className="btn ghost small" id="lock-check" disabled={busy} onClick={check}>열렸는지 확인</button>
+        {msg && <p className="small" id="lock-msg" role="status">{msg}</p>}
+      </Card>
+      <p className="small muted center">강사 프로필은 지금도 오른쪽 위 사람 아이콘에서 쓸 수 있어요.</p>
+    </div>
+  );
+}
+
 /* 결제 내역 (최근 12개) */
 function PayHistory({ srv }) {
   const [rows, setRows] = useState(null);
@@ -3394,6 +3488,10 @@ function TrainerPlanCard() {
       <p className="small" id="tplan-line">프로 등급과 같은 기능 · <span className="nw">구독료 면제</span></p>
     </Card>);
   if (!q) return null;
+  if (STORE_APP) return (
+    <Card title="내 등급" right={<span className={"pill" + (s.on ? " ok" : "")} id="tplan-state">{q.plan ? q.plan.name : "등급 없음"}</span>}>
+      <p className="small" id="tplan-line">{q.plan ? <><QuotaText q={q} /> · <span className="nw">{s.label}</span></> : "이용 중인 등급이 없어요."}</p>
+    </Card>);
   const run = async (fn, okMsg) => { setBusy(true); setMsg(""); try { const r = await fn(); if (r && r.error) throw r.error; if (r && r.ok === false) throw new Error(r.error); setMsg(typeof okMsg === "function" ? okMsg(r) : okMsg); setOpen(""); await srv.reload(); } catch (e) { setMsg(errMsg(e)); } setBusy(false); };
   const ask = () => run(() => srv.sb.rpc("request_subscription", { p_plan: plan }).then((r) => (r.error ? r : { ok: true, already: r.data === "already" })), (r) => (r.already ? "오늘 이미 신청했어요." : "등급 변경을 신청했어요. 마스터가 확인하면 바뀌어요."));
   const doUp = () => run(() => callBilling(srv.sb, { action: "upgrade", plan }), (r) => (r.free ? `${euro(sel.name)} 바꿨어요.` : `${won(r.amount)} 결제하고 ${euro(sel.name)} 바꿨어요.`));
@@ -3584,6 +3682,11 @@ function App() {
     }, 40000);
     return () => clearInterval(t);
   }, [mode, sb]);
+  // 푸시 알림 켜기 (스토어 앱, 로그인한 사람마다 한 번). 알림을 누르면 알림 창, 앱이 켜진 채 받으면 바로 새로고침
+  useEffect(() => {
+    if (mode !== "server" || !userId || !STORE_APP) return;
+    pushOn(sb, () => { reload(); setBell(true); }, () => { if (idle()) reload(); });
+  }, [mode, userId]);
 
   const update = (fn) => setDB((prev) => { const next = deepCopy(prev); fn(next); next.sample = false; return next; });
   setCatalog(db.exercises); setPeople(smeta.people);
@@ -3608,7 +3711,7 @@ function App() {
   }, []);
   const addMember = () => {
     if (!newName.trim()) return;
-    if (quota && quota.full) { alertMsg(`${quota.plan ? quota.plan.name + " 등급은 " : ""}회원 ${quota.limit}명까지 연결할 수 있어요. 사람 아이콘 › 내 구독에서 등급을 올려 주세요.`); return; }
+    if (quota && quota.full) { alertMsg(`${quota.plan ? quota.plan.name + " 등급은 " : ""}회원 ${quota.limit}명까지 연결할 수 있어요.${UPGRADE_HINT}`); return; }
     const id = uid();
     update((x) => { x.members.push({ id, name: newName.trim(), sex: "M", birth: "1995-01-01", phone: "", goal: "maintain", restingHR: "", hrFormula: "tanaka", zoneMethod: "karvonen", activityMode: "auto", activityManual: 1.55, meals: 4, memo: "", ...(mode === "server" ? { trainerIds: [userId] } : {}) }); x.activeId = id; });
     setNewName(""); setAdding(false); setMview("detail"); setTab("member");
@@ -3619,7 +3722,8 @@ function App() {
   };
   const useLocal = () => { lsSet(LOCAL_ONLY_KEY, "1"); setLocalOnly(true); };
   const goLogin = () => { lsSet(LOCAL_ONLY_KEY, null); setLocalOnly(false); setAcct(false); };
-  const logout = async () => { await flush(); setAcct(false); try { await sb.auth.signOut(); } catch (e) {} setSession(null); };
+  const logout = async () => { await flush(); setAcct(false); await pushOff(sb); try { await sb.auth.signOut(); } catch (e) {} setSession(null); };
+  const deleted = async () => { setAcct(false); try { await sb.auth.signOut({ scope: "local" }); } catch (e) {} setSession(null); alertMsg("계정을 삭제했어요. 그동안 Crack GYM을 써 주셔서 고마워요."); };
   const localRaw = mode === "server" && role === "trainer" && lsGet(UPLOADED_KEY) !== "1" ? localDBRaw() : null;
   const localData = localRaw && !localRaw.sample && localRaw.members?.length ? localRaw : null;
   const importLocal = () => {
@@ -3730,10 +3834,10 @@ function App() {
         {mode === "local" && <div className="notice">지금은 이 기기에만 저장됩니다. 일정·과제·강사 연결은 <button className="linkbtn" onClick={() => (cfg ? goLogin() : setAcct(true))}>{cfg ? "로그인" : "서버 연결"}</button>하면 쓸 수 있어요.{db.sample && <> 아래는 예시 회원 2명의 샘플입니다. <button className="linkbtn" onClick={() => setDB({ sample: false, activeId: null, members: [], measurements: [], sessions: [], exercises: db.exercises || DEFAULT_EXERCISES })}>모두 비우기</button></>}</div>}
         {mode === "server" && sync.state === "error" && <div className="notice bad">{sync.msg} <button className="linkbtn" onClick={flush}>다시 저장</button></div>}
         {toast && <div className="toast" role="status">{toast}</div>}
-        {srv && billingOn() && !locked && profile.billing && profile.billing.fail_count > 0 && <div className="notice bad" id="bill-fail">구독 결제가 안 됐어요. {subState(profile.sub_until).on ? `${mdDot(profile.sub_until)}까지 카드를 바꾸지 않으면 강사 기능이 잠겨요.` : ""} <button className="linkbtn" onClick={() => setAcct(true)}>카드 바꾸기</button></div>}
+        {srv && billingOn() && !STORE_APP && !locked && profile.billing && profile.billing.fail_count > 0 && <div className="notice bad" id="bill-fail">구독 결제가 안 됐어요. {subState(profile.sub_until).on ? `${mdDot(profile.sub_until)}까지 카드를 바꾸지 않으면 강사 기능이 잠겨요.` : ""} <button className="linkbtn" onClick={() => setAcct(true)}>카드 바꾸기</button></div>}
         <main className="main">{body()}
           <p className="foot">이 앱의 수치는 공인 공식에 따른 추정치이며 의료적 진단을 대신하지 않습니다. <button className="linkbtn" id="foot-refs" onClick={() => setRefs({ ids: null })}>근거·데이터 구조 보기</button>{mode === "local" && <> <button className="linkbtn" onClick={() => { setDB(sampleDB()); }}>샘플 데이터 다시 불러오기</button></>}</p>
-          <p className="foot" id="foot-legal"><LegalLinks /></p>
+          <p className="foot" id="foot-legal"><LegalLinks keys={STORE_APP ? ["terms", "privacy"] : null} /></p>
           <BizInfo />
         </main>
         {!locked && <nav className={"nav n" + tabs.length} style={{ gridTemplateColumns: `repeat(${tabs.length},1fr)` }}>
@@ -3742,7 +3846,7 @@ function App() {
         </nav>}
         {refs && <Sheet ids={refs.ids} onClose={() => setRefs(null)} />}
         {bell && srv && <NotifySheet notes={notes} onClose={() => setBell(false)} onGo={openNote} />}
-        {acct && <AccountSheet onClose={() => setAcct(false)} cfg={cfg} saveCfg={saveCfg} srv={srv} sync={sync} flush={flush} local={mode === "local"} goLogin={goLogin} logout={logout} localData={localData} importLocal={importLocal} />}
+        {acct && <AccountSheet onClose={() => setAcct(false)} cfg={cfg} saveCfg={saveCfg} srv={srv} sync={sync} flush={flush} local={mode === "local"} goLogin={goLogin} logout={logout} deleted={deleted} localData={localData} importLocal={importLocal} />}
       </div>
     </Store.Provider>
   );
