@@ -1,5 +1,5 @@
 {
-  "name": "tempt-fit",
+  "name": "crack-gym",
   "private": true,
   "type": "module",
   "scripts": { "build": "node build/build.mjs app/" },
