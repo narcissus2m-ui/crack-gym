@@ -458,14 +458,18 @@ create table if not exists public.assignments (
   created_at timestamptz not null default now()
 );
 create index if not exists assignments_member_idx on public.assignments(member_id, due_on);
+-- 자율학습: 회원이 스스로 만든 과제(self = true, trainer_id = 만든 회원 본인). 강사는 보기만, 제출 때 알림
+alter table public.assignments add column if not exists self boolean not null default false;
 create or replace function public.assignment_stamp() returns trigger
 language plpgsql security definer set search_path = public as $$
 begin
   if tg_op = 'INSERT' then
     if auth.uid() is not null and not public.is_master() then new.trainer_id := auth.uid(); end if;
+    -- 회원 본인이 만들면 언제나 자율학습, 강사·마스터가 만들면 언제나 강사 과제
+    if auth.uid() is not null then new.self := public.is_member_owner(new.member_id) and not public.is_linked_trainer(new.member_id); end if;
     new.created_at := now(); new.done_at := null; new.photos := '[]'::jsonb; new.member_note := '';
   elsif coalesce(current_setting('app.admin', true), '') <> '1' then
-    new.trainer_id := old.trainer_id; new.member_id := old.member_id; new.created_at := old.created_at;
+    new.trainer_id := old.trainer_id; new.member_id := old.member_id; new.created_at := old.created_at; new.self := old.self;
     new.done_at := old.done_at; new.photos := old.photos; new.member_note := old.member_note;
   end if;
   new.updated_at := now();
@@ -487,10 +491,17 @@ begin
   insert into public.sessions (id, member_id, date, time, entries, note, assignment_id, created_by)
     values ('as_' || aid, a.member_id, d, to_char(t at time zone 'Asia/Seoul', 'HH24:MI'),
       (select coalesce(jsonb_agg(jsonb_build_object('id', 'as' || n, 'kind', 'strength') || (x - 'id')), '[]'::jsonb) from jsonb_array_elements(a.items) with ordinality as e(x, n)),
-      '과제: ' || coalesce(nullif(a.title, ''), '운동 과제'), aid, auth.uid())
+      case when a.self then '자율학습: ' else '과제: ' end || coalesce(nullif(a.title, ''), case when a.self then '자율학습' else '운동 과제' end), aid, auth.uid())
     on conflict (id) do nothing;
-  perform public.notify_user(a.trainer_id, 'submitted', '과제 제출',
-    coalesce(nullif((select name from public.members where id = a.member_id), ''), '회원') || ' 회원이 ' || case when d > a.due_on then '기한이 지나 ' else '' end || '과제를 제출했어요.', aid);
+  if a.self then
+    -- 자율학습은 연결된 강사 모두에게 제출 알림
+    perform public.notify_user(t2.trainer_id, 'submitted', '자율학습 제출',
+      coalesce(nullif((select name from public.members where id = a.member_id), ''), '회원') || ' 회원이 자율학습을 마쳤어요. ' || coalesce(nullif(a.title, ''), '자율학습'), aid)
+      from public.member_trainers t2 where t2.member_id = a.member_id;
+  else
+    perform public.notify_user(a.trainer_id, 'submitted', '과제 제출',
+      coalesce(nullif((select name from public.members where id = a.member_id), ''), '회원') || ' 회원이 ' || case when d > a.due_on then '기한이 지나 ' else '' end || '과제를 제출했어요.', aid);
+  end if;
   perform set_config('app.admin', '', true);
   return t;
 end $$;
@@ -603,6 +614,7 @@ create trigger requests_stamp before insert on public.requests for each row exec
 create or replace function public.assignment_notify() returns trigger
 language plpgsql security definer set search_path = public as $$
 begin
+  if new.self then return new; end if;  -- 자율학습은 만들 때 알림 없음
   perform public.notify_member(new.member_id, 'assignment', '새 과제', public.tname(new.trainer_id) || ' 강사 · 기한 ' || to_char(new.due_on, 'MM.DD'), new.id);
   return new;
 end $$;
@@ -743,6 +755,17 @@ do $$ declare t text; begin
     execute format('create policy %1$s_delete on public.%1$s for delete to authenticated using (public.is_master() or (trainer_id = auth.uid() and public.is_linked_trainer(member_id)))', t);
   end loop;
 end $$;
+-- 자율학습: 회원 본인은 자기 자율학습만 만들기·고치기(제출 전)·지우기. 강사는 회원 자율학습을 보기만(고치기·지우기 불가)
+drop policy if exists assignments_self_insert on public.assignments;
+create policy assignments_self_insert on public.assignments for insert to authenticated with check (self and public.is_member_owner(member_id));
+drop policy if exists assignments_self_update on public.assignments;
+create policy assignments_self_update on public.assignments for update to authenticated using (self and done_at is null and public.is_member_owner(member_id)) with check (self and public.is_member_owner(member_id));
+drop policy if exists assignments_self_delete on public.assignments;
+create policy assignments_self_delete on public.assignments for delete to authenticated using (self and public.is_member_owner(member_id));
+drop policy if exists assignments_update on public.assignments;
+create policy assignments_update on public.assignments for update to authenticated using (public.is_master() or (not self and trainer_id = auth.uid() and public.is_active_trainer() and public.is_linked_trainer(member_id))) with check (public.is_master() or public.is_linked_trainer(member_id));
+drop policy if exists assignments_delete on public.assignments;
+create policy assignments_delete on public.assignments for delete to authenticated using (public.is_master() or (not self and trainer_id = auth.uid() and public.is_linked_trainer(member_id)));
 
 alter table public.requests enable row level security;
 drop policy if exists requests_select on public.requests;

@@ -357,6 +357,63 @@ async function overflowCheck(p, tag) {
   await M.click("#as-sheet >> text=닫기");
   ok(!!(await asRole(muid, "update public.assignments set due_on = current_date + 10 where id='aold'")).error || (await asRole(muid, "update public.assignments set due_on = current_date + 10 where id='aold'")).rowCount === 0, "서버: 회원은 과제 기한을 못 바꿈");
 
+  // ── 자율학습: 회원이 스스로 만드는 과제 (강사는 보기만, 제출 때 알림)
+  const tNoti0 = await count(`notifications where user_id='${tid}'`), mNoti0 = await count(`notifications where user_id='${muid}'`);
+  await M.click("#as-self-new"); await M.waitForSelector("#as-form");
+  ok(!(await M.$("#as-members")), "자율학습: 회원 고르는 칸 없음");
+  await M.fill("#as-title", "아침 스트레칭");
+  await M.click("#plan-add"); const sb0 = await M.$$("#plan-lib li input"); await sb0[0].click(); await M.click("#plan-done");
+  await M.click("#as-save"); await wait(900);
+  const sa = (await q1("select * from assignments where title='아침 스트레칭'"))[0];
+  ok(sa && sa.self === true && sa.trainer_id === muid && sa.member_id === mid, "자율학습 저장 (self, 만든 회원 본인)");
+  ok((await count(`notifications where user_id='${tid}'`)) === tNoti0 && (await count(`notifications where user_id='${muid}'`)) === mNoti0, "자율학습 만들 때는 알림 없음");
+  await M.waitForSelector('[data-as="아침 스트레칭"][data-self="1"] .tag.self');
+  ok((await M.textContent('[data-as="아침 스트레칭"]')).includes("자율학습"), "목록에 자율학습 꼬리표");
+  await M.click('#as-src >> text=자율학습'); await wait(200);
+  ok((await M.$$("#as-list li")).length === 1 && !!(await M.$('[data-as="아침 스트레칭"]')), "자율학습 필터");
+  await M.click('#as-src >> text=강사 과제'); await wait(200);
+  ok(!(await M.$('[data-as="아침 스트레칭"]')) && !!(await M.$('[data-as="하체 홈트"]')), "강사 과제 필터");
+  await M.click('#as-src >> text=전체'); await wait(200);
+  await M.click('[data-as="하체 홈트"] .asrow'); await M.waitForSelector("#as-sheet");
+  ok(!(await M.$("#as-edit")) && !(await M.$("#as-del")), "회원은 강사 과제를 못 고치고 못 지움");
+  await M.click("#as-sheet >> text=닫기");
+  await M.click('[data-as="아침 스트레칭"] .asrow'); await M.waitForSelector("#as-sheet");
+  await M.click("#as-edit"); await M.waitForSelector("#as-form"); await M.fill("#as-title", "아침 스트레칭 20분"); await M.click("#as-save"); await wait(900);
+  ok((await q1("select title from assignments where id=$1", [sa.id]))[0].title === "아침 스트레칭 20분", "자율학습 고치기");
+  await shot(M, "m-self-list");
+  await M.click('[data-as="아침 스트레칭 20분"] .asrow'); await M.waitForSelector("#as-sheet");
+  for (const b of await M.$$("#as-items input[type=checkbox]")) await b.click();
+  await M.click("#as-submit"); await wait(1200);
+  ok(await M.$('#as-sheet [data-stamp="ok"]'), "자율학습 제출: 제출 완료 도장");
+  await shot(M, "m-self-stamp");
+  ok((await q1(`select note from sessions where id='as_${sa.id}'`))[0]?.note === "자율학습: 아침 스트레칭 20분", "제출한 자율학습이 운동 기록에 들어감");
+  ok((await count(`notifications where user_id='${tid}' and kind='submitted' and title='자율학습 제출'`)) === 1, "연결된 강사에게 자율학습 제출 알림");
+  ok(!(await M.$("#as-edit")), "제출한 자율학습은 고치기 없음");
+  await M.click("#as-sheet >> text=닫기");
+  // 서버 권한
+  ok((await asRole(muid, "update public.assignments set title='x' where id=$1", [sa.id])).rowCount === 0, "서버: 제출한 자율학습은 못 고침");
+  ok(!!(await asRole(muid, "insert into public.assignments(id, member_id, title, due_on) values ('ax1', 'nobody', 'x', current_date)")).error, "서버: 남의 회원에게 자율학습 못 만듦");
+  const fake = await asRole(muid, "insert into public.assignments(id, member_id, title, due_on, self) values ('ax2', $1, 'x', current_date, false) returning self", [mid]);
+  ok(fake.rows && fake.rows[0].self === true, "서버: 회원이 만든 과제는 언제나 자율학습");
+  const tfake = await asRole(tid, "insert into public.assignments(id, member_id, title, due_on, self) values ('ax3', $1, 'x', current_date, true) returning self", [mid]);
+  ok(tfake.rows && tfake.rows[0].self === false, "서버: 강사가 만든 과제는 자율학습이 될 수 없음");
+  ok((await asRole(tid, "update public.assignments set title='x' where id=$1", [sa.id])).rowCount === 0 && (await asRole(tid, "delete from public.assignments where id=$1", [sa.id])).rowCount === 0, "서버: 강사는 회원 자율학습을 못 고치고 못 지움");
+  ok((await asRole(tid, "select id from public.assignments where id=$1", [sa.id])).rowCount === 1, "서버: 연결된 강사는 자율학습을 볼 수 있음");
+  // 강사 화면: 회원 자율학습 (보기만)
+  await refresh(T); await tab(T, "assign");
+  ok(!(await T.$('[data-as="아침 스트레칭 20분"]')), "강사 보낸 과제 목록에는 자율학습 없음");
+  await T.click('#as-src >> text=회원 자율학습'); await T.waitForSelector('[data-as="아침 스트레칭 20분"]');
+  await shot(T, "t-self-list");
+  await T.click('[data-as="아침 스트레칭 20분"] .asrow'); await T.waitForSelector("#as-sheet");
+  ok(!(await T.$("#as-edit")) && !(await T.$("#as-del")) && (await T.textContent("#as-sheet")).includes("자율학습"), "강사: 회원 자율학습 보기만");
+  await T.click("#as-sheet >> text=닫기");
+  await T.click('#as-src >> text=보낸 과제');
+  // 제출 전 자율학습 지우기
+  await M.click("#as-self-new"); await M.waitForSelector("#as-form"); await M.fill("#as-title", "지울 자율학습");
+  await M.click("#plan-add"); await (await M.$$("#plan-lib li input"))[0].click(); await M.click("#plan-done"); await M.click("#as-save"); await wait(900);
+  await M.click('[data-as="지울 자율학습"] .asrow'); await M.waitForSelector("#as-sheet"); await M.click("#as-del"); await M.click("#as-sheet .btn.danger"); await wait(900);
+  ok((await count("assignments where title='지울 자율학습'")) === 0, "자율학습 지우기");
+
   // 회원 알림 읽음
   await M.click("#bell"); await M.waitForSelector("#notify"); await wait(600); await M.click("#notify >> text=닫기");
   ok((await count(`notifications where user_id='${muid}' and not read`)) === 0 && (await M.getAttribute("#bell", "aria-label")) === "알림", "알림 열면 읽음 처리");
@@ -548,6 +605,10 @@ async function overflowCheck(p, tag) {
     await T.click(`[data-sch]`); await T.waitForSelector("#sch-sheet"); await overflowCheck(T, `${w}px 일정 상세`); await shot(T, `t-sheet-${w}`); await T.click("#sch-sheet >> text=닫기");
     await T.click('#bulk-members [data-m="박회원"]'); await T.click('button[aria-label="다음 달"]'); await T.click(`#bulk-cal [data-date="${ym}-15"]`); await overflowCheck(T, `${w}px 일괄 잡기`); await shot(T, `t-bulk-${w}`); await T.click("text=‹ 일정으로");
     await tab(M, "assign"); await M.click('[data-as="하체 홈트"] .asrow'); await overflowCheck(M, `${w}px 과제 도장`); await shot(M, `m-stamp-${w}`); await M.click("#as-sheet >> text=닫기");
+    await M.click('[data-as="아침 스트레칭 20분"] .asrow'); await overflowCheck(M, `${w}px 자율학습 도장`); await M.click("#as-sheet >> text=닫기");
+    await M.click('#as-src >> text=자율학습'); await overflowCheck(M, `${w}px 회원 자율학습 목록`); await M.click('#as-src >> text=전체');
+    await M.click("#as-self-new"); await M.waitForSelector("#as-form"); await overflowCheck(M, `${w}px 자율학습 만들기`); await M.click("#as-form .back");
+    await tab(T, "assign"); await T.click('#as-src >> text=회원 자율학습'); await overflowCheck(T, `${w}px 강사 회원 자율학습`); await shot(T, `t-self-${w}`); await T.click('#as-src >> text=보낸 과제');
   }
 
   ok(errors.length === 0, "페이지 오류 없음" + (errors.length ? " → " + errors.slice(0, 5).join(" | ") : ""));

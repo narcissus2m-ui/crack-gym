@@ -495,7 +495,7 @@ const TABLES = [["members", memberRow], ["measurements", measRow], ["sessions", 
 const fromPkgRow = (r) => ({ id: r.id, trainerId: r.trainer_id, memberId: r.member_id, total: r.total, perDays: r.per_days, startsOn: String(r.starts_on).slice(0, 10), expiresOn: String(r.expires_on).slice(0, 10), note: r.note || "", createdAt: r.created_at });
 const fromSchRow = (r) => ({ id: r.id, trainerId: r.trainer_id, memberId: r.member_id, kind: r.kind, at: new Date(r.starts_at), minutes: r.minutes, status: r.status, packageId: r.package_id, plan: r.plan || [], note: r.note || "", cancelReason: r.cancel_reason || "" });
 const fromReqRow = (r) => ({ id: r.id, kind: r.kind, memberId: r.member_id, trainerId: r.trainer_id, scheduleId: r.schedule_id, at: r.want_at ? new Date(r.want_at) : null, minutes: r.minutes, reason: r.reason || "", status: r.status, createdAt: r.created_at, decidedAt: r.decided_at });
-const fromAsRow = (r) => ({ id: r.id, trainerId: r.trainer_id, memberId: r.member_id, title: r.title || "", items: r.items || [], dueOn: String(r.due_on).slice(0, 10), note: r.note || "", doneAt: r.done_at ? new Date(r.done_at) : null, photos: r.photos || [], memberNote: r.member_note || "", createdAt: r.created_at });
+const fromAsRow = (r) => ({ id: r.id, trainerId: r.trainer_id, memberId: r.member_id, title: r.title || "", items: r.items || [], dueOn: String(r.due_on).slice(0, 10), note: r.note || "", doneAt: r.done_at ? new Date(r.done_at) : null, photos: r.photos || [], memberNote: r.member_note || "", self: !!r.self, createdAt: r.created_at });
 const tNameOf = (p) => (p && ((p.tprofile && p.tprofile.nickname) || p.display_name)) || "강사";
 
 async function fetchAll(sb, table, order = ["created_at", "id"]) {
@@ -1319,7 +1319,7 @@ function SessionDetail({ s, d }) {
   const setMedia = (eid, fn) => update((x) => { x.sessions = x.sessions.map((ss) => (ss.id !== s.id ? ss : { ...ss, entries: ss.entries.map((e) => (e.id === eid ? { ...e, media: fn(e.media || []) } : e)) })); });
   return (
     <div className="sdetail" data-session={s.id}>
-      <p className="small"><b>{s.time || "시간 미입력"}</b> · <span className={"tag" + ((s.trainerIds || []).length ? " pt" : "")}>{sessWho(staff, s)}</span>{s.entries.some((en) => entryCat(en) === "pilates") && <span className="tag eq">필라테스</span>}<RecTag r={s} m={d.m} />{s.assignmentId && <span className="tag pt">과제</span>}</p>
+      <p className="small"><b>{s.time || "시간 미입력"}</b> · <span className={"tag" + ((s.trainerIds || []).length ? " pt" : "")}>{sessWho(staff, s)}</span>{s.entries.some((en) => entryCat(en) === "pilates") && <span className="tag eq">필라테스</span>}<RecTag r={s} m={d.m} />{s.assignmentId && <span className="tag pt">{/^자율학습:/.test(s.note) ? "자율학습" : "과제"}</span>}</p>
       {s.note && <p className="note">{s.note}</p>}
       {s.entries.map((en) => (
         <div key={en.id} className="sd-e">
@@ -2698,25 +2698,38 @@ function PackageCard({ m }) {
 }
 
 /* ───────── 과제 탭 ───────── */
+// 과제 두 가지: 강사가 회원에게 주는 과제, 회원이 스스로 만드는 자율학습(self). 강사는 회원 자율학습을 보기만 하고 제출 때 알림을 받음
+const AsWho = ({ a, isMem, db }) => <>{!isMem && memberName(db, a.memberId) + " 회원 · "}{a.self ? <span className="tag self">자율학습</span> : isMem ? (PEOPLE[a.trainerId]?.name || "강사") + " 강사" : ""}</>;
 function AssignTab() {
   const { db, srv } = useStore();
   const isMem = srv.profile.role === "member";
-  const [form, setForm] = useState(null), [open, setOpen] = useState(null), [filter, setFilter] = useState("all");
-  useTabCmd("tempt-assign", (x) => { if (x.memberId) setForm({ memberId: x.memberId }); if (x.open) setOpen(x.open); });
-  const { asg } = useMySchedules();
-  const sorted = asg.slice().sort((a, b) => (!!a.doneAt - !!b.doneAt) || a.dueOn.localeCompare(b.dueOn));
+  const [form, setForm] = useState(null), [open, setOpen] = useState(null), [filter, setFilter] = useState("all"), [src, setSrc] = useState(isMem ? "all" : "sent");
+  const { asg, mine } = useMySchedules();
+  // 강사: 연결된 회원의 자율학습 (보기만)
+  const selfOf = useMemo(() => (isMem ? [] : (db.assignments || []).filter((a) => a.self && db.members.some((m) => m.id === a.memberId && !m.mine && (m.trainerIds || []).includes(srv.user.id)))), [db.assignments, db.members, isMem]);
+  const all = isMem ? asg : asg.concat(selfOf);
+  useTabCmd("tempt-assign", (x) => {
+    if (x.memberId) setForm({ memberId: x.memberId });
+    if (x.open) { setOpen(x.open); const t = (db.assignments || []).find((a) => a.id === x.open); if (t && !isMem) setSrc(t.self ? "self" : "sent"); }
+  });
+  const myId = isMem ? db.members.find((m) => m.mine)?.id : null;
+  const base = isMem ? asg.filter((a) => src === "all" || (src === "self" ? a.self : !a.self)) : src === "self" ? selfOf : asg;
+  const sorted = base.slice().sort((a, b) => (!!a.doneAt - !!b.doneAt) || a.dueOn.localeCompare(b.dueOn));
   const list = sorted.filter((a) => filter === "all" || (filter === "todo" ? !a.doneAt : !!a.doneAt));
-  if (form && !isMem) return <AssignForm init={form} onClose={() => setForm(null)} />;
-  const a0 = open && asg.find((a) => a.id === open);
+  if (form) return <AssignForm init={form} self={isMem} memberId={myId} onClose={() => setForm(null)} />;
+  const a0 = open && all.find((a) => a.id === open);
+  const empty = isMem ? (src === "self" ? "아직 만든 자율학습이 없어요. 스스로 할 운동을 정해 보세요." : src === "trainer" ? "받은 과제가 없어요. 강사가 과제를 보내면 알림이 와요." : "과제가 없어요. 강사가 보낸 과제와 내가 만든 자율학습이 여기에 모여요.")
+    : src === "self" ? "회원이 만든 자율학습이 없어요. 회원이 마치면 알림이 와요." : "아직 보낸 과제가 없어요.";
   return (
     <div className="stack">
-      {!isMem && <button className="btn" id="as-new" onClick={() => setForm({})}>+ 과제 주기</button>}
-      <Card title={isMem ? "내 과제" : "보낸 과제"} right={<Seg value={filter} options={[["all", "전체"], ["todo", isMem ? "할 것" : "미제출"], ["done", "제출"]]} onChange={setFilter} small />}>
-        {!list.length && <p className="small muted" id="as-empty">{isMem ? "받은 과제가 없어요. 강사가 과제를 보내면 알림이 와요." : "아직 보낸 과제가 없어요."}</p>}
+      {isMem ? (myId && <button className="btn" id="as-self-new" onClick={() => setForm({})}>+ 자율학습 만들기</button>) : <button className="btn" id="as-new" onClick={() => setForm({})}>+ 과제 주기</button>}
+      <div id="as-src"><Seg value={src} options={isMem ? [["all", "전체"], ["trainer", "강사 과제"], ["self", "자율학습"]] : [["sent", "보낸 과제"], ["self", "회원 자율학습"]]} onChange={setSrc} /></div>
+      <Card title={isMem ? (src === "self" ? "내 자율학습" : src === "trainer" ? "강사 과제" : "내 과제") : src === "self" ? "회원 자율학습" : "보낸 과제"} right={<Seg value={filter} options={[["all", "전체"], ["todo", isMem ? "할 것" : "미제출"], ["done", "제출"]]} onChange={setFilter} small />}>
+        {!list.length && <p className="small muted" id="as-empty">{empty}</p>}
         <ul className="aslist" id="as-list">{list.map((a) => { const k = asStamp(a), dl = Math.round((new Date(a.dueOn + "T00:00") - new Date(todayISO() + "T00:00")) / 864e5); return (
-          <li key={a.id} data-as={a.title}>
+          <li key={a.id} data-as={a.title} data-self={a.self ? "1" : undefined}>
             <button type="button" className="asrow" onClick={() => setOpen(a.id)}>
-              <span className="grow"><b>{a.title || "운동 과제"}</b><span className="small muted">{isMem ? (PEOPLE[a.trainerId]?.name || "강사") + " 강사" : memberName(db, a.memberId) + " 회원"} · 운동 {a.items.length}개 · 기한 {mdText(a.dueOn)}{!a.doneAt && dl >= 0 ? ` · D-${dl}` : ""}</span></span>
+              <span className="grow"><b>{a.title || (a.self ? "자율학습" : "운동 과제")}</b><span className="small muted">{isMem ? <AsWho a={a} isMem db={db} /> : memberName(db, a.memberId) + " 회원"} · 운동 {a.items.length}개 · 기한 {mdText(a.dueOn)}{!a.doneAt && dl >= 0 ? ` · D-${dl}` : ""}</span></span>
               <Stamp k={k} small />
             </button>
           </li>); })}</ul>
@@ -2725,32 +2738,34 @@ function AssignTab() {
     </div>
   );
 }
-function AssignForm({ init, onClose }) {
+// 과제 주기(강사) · 자율학습 만들기(회원 본인, 회원 고르는 칸 없음)
+function AssignForm({ init, self, memberId, onClose }) {
   const { db, srv } = useStore();
   const e0 = init.edit;
-  const members = sortMembers(db.members.filter((m) => !m.mine && (m.trainerIds || []).includes(srv.user.id)));
-  const [f, setF] = useState(() => e0 ? { memberId: e0.memberId, title: e0.title, items: e0.items, dueOn: e0.dueOn, note: e0.note } : { memberId: init.memberId || (members.length === 1 ? members[0].id : ""), title: "", items: [], dueOn: addDays(todayISO(), 3), note: "" });
+  const members = self ? [] : sortMembers(db.members.filter((m) => !m.mine && (m.trainerIds || []).includes(srv.user.id)));
+  const [f, setF] = useState(() => e0 ? { memberId: e0.memberId, title: e0.title, items: e0.items, dueOn: e0.dueOn, note: e0.note } : { memberId: self ? memberId : init.memberId || (members.length === 1 ? members[0].id : ""), title: "", items: [], dueOn: addDays(todayISO(), self ? 0 : 3), note: "" });
   const [busy, setBusy] = useState(false);
   const save = async () => {
     setBusy(true);
-    const row = { member_id: f.memberId, title: f.title.trim() || "운동 과제", items: f.items, due_on: f.dueOn, note: f.note.trim() };
-    const ok = await runSrv(srv, () => (e0 ? srv.sb.from("assignments").update(row).eq("id", e0.id) : srv.sb.from("assignments").insert({ id: "a" + uid(), ...row })));
-    setBusy(false); if (ok) { alertMsg(e0 ? "과제를 고쳤어요." : `${memberName(db, f.memberId)} 회원에게 과제를 보냈어요.`); onClose(); }
+    const row = { member_id: f.memberId, title: f.title.trim() || (self ? "자율학습" : "운동 과제"), items: f.items, due_on: f.dueOn, note: f.note.trim() };
+    const ok = await runSrv(srv, () => (e0 ? srv.sb.from("assignments").update(row).eq("id", e0.id) : srv.sb.from("assignments").insert({ id: "a" + uid(), ...row, ...(self ? { self: true } : {}) })));
+    setBusy(false); if (ok) { alertMsg(e0 ? (self ? "자율학습을 고쳤어요." : "과제를 고쳤어요.") : self ? "자율학습을 만들었어요. 다 하면 체크하고 제출하세요." : `${memberName(db, f.memberId)} 회원에게 과제를 보냈어요.`); onClose(); }
   };
   return (
     <div className="stack" id="as-form">
       <button className="btn ghost small back" onClick={onClose}>‹ 과제 목록</button>
-      <Card title={e0 ? "과제 고치기" : "과제 주기"}>
+      <Card title={self ? (e0 ? "자율학습 고치기" : "자율학습 만들기") : e0 ? "과제 고치기" : "과제 주기"}>
         <div className="form">
-          {!e0 && <div className="field"><span>회원</span><div className="chips" id="as-members">{members.map((m) => <button key={m.id} type="button" className={"chip tog" + (f.memberId === m.id ? " on" : "")} aria-pressed={f.memberId === m.id} data-m={m.name} onClick={() => setF({ ...f, memberId: m.id })}>{m.name}</button>)}</div>
+          {self && !e0 && <p className="small muted">스스로 할 운동을 정해 두고, 다 하면 체크해서 제출해요. 제출하면 운동 기록에 들어가고 연결된 강사에게 알림이 가요.</p>}
+          {!self && !e0 && <div className="field"><span>회원</span><div className="chips" id="as-members">{members.map((m) => <button key={m.id} type="button" className={"chip tog" + (f.memberId === m.id ? " on" : "")} aria-pressed={f.memberId === m.id} data-m={m.name} onClick={() => setF({ ...f, memberId: m.id })}>{m.name}</button>)}</div>
             {!members.length && <em>연결된 회원이 없어요.</em>}</div>}
           <div className="form cols">
-            <Field label="제목"><input id="as-title" value={f.title} maxLength={40} onChange={(e) => setF({ ...f, title: e.target.value })} placeholder="예: 하체 홈트" /></Field>
+            <Field label="제목"><input id="as-title" value={f.title} maxLength={40} onChange={(e) => setF({ ...f, title: e.target.value })} placeholder={self ? "예: 아침 스트레칭" : "예: 하체 홈트"} /></Field>
             <Field label="기한"><input id="as-due" type="date" value={f.dueOn} onChange={(e) => setF({ ...f, dueOn: e.target.value })} /></Field>
           </div>
           <div className="field"><span>운동 (여러 개 체크 → 무게·횟수·RIR)</span><PlanEditor items={f.items} onChange={(items) => setF({ ...f, items })} /></div>
-          <Field label="설명 (선택)"><textarea id="as-note" rows="2" value={f.note} onChange={(e) => setF({ ...f, note: e.target.value })} placeholder="예: 세트 사이 1분 휴식, 무릎이 아프면 중단" /></Field>
-          <button className="btn" id="as-save" disabled={busy || !f.memberId || !f.items.length || !f.dueOn} onClick={save}>{busy ? "보내는 중…" : e0 ? "저장" : "과제 보내기"}</button>
+          <Field label={self ? "메모 (선택)" : "설명 (선택)"}><textarea id="as-note" rows="2" value={f.note} onChange={(e) => setF({ ...f, note: e.target.value })} placeholder={self ? "예: 출근 전 20분" : "예: 세트 사이 1분 휴식, 무릎이 아프면 중단"} /></Field>
+          <button className="btn" id="as-save" disabled={busy || !f.memberId || !f.items.length || !f.dueOn} onClick={save}>{busy ? (self ? "저장 중…" : "보내는 중…") : e0 ? "저장" : self ? "자율학습 만들기" : "과제 보내기"}</button>
         </div>
       </Card>
     </div>
@@ -2769,9 +2784,9 @@ function AssignSheet({ a, onClose, onEdit }) {
   };
   const del = async () => { setBusy(true); const ok = await runSrv(srv, () => srv.sb.from("assignments").delete().eq("id", a.id)); setBusy(false); if (ok) onClose(); };
   return (
-    <Modal title={a.title || "운동 과제"} onClose={onClose} id="as-sheet" wide>
+    <Modal title={a.title || (a.self ? "자율학습" : "운동 과제")} onClose={onClose} id="as-sheet" wide>
       <div className="as-top">
-        <p className="small">{isMem ? (PEOPLE[a.trainerId]?.name || "강사") + " 강사" : memberName(db, a.memberId) + " 회원"} · 기한 <b>{mdText(a.dueOn)} {wdOf(a.dueOn)}</b>{a.doneAt ? ` · 제출 ${mdText(dayOf(a.doneAt))} ${hm(a.doneAt)}` : ""}</p>
+        <p className="small"><AsWho a={a} isMem={isMem} db={db} /> · 기한 <b>{mdText(a.dueOn)} {wdOf(a.dueOn)}</b>{a.doneAt ? ` · 제출 ${mdText(dayOf(a.doneAt))} ${hm(a.doneAt)}` : ""}</p>
         <Stamp key={stampKey} k={k} />
       </div>
       {a.note && <p className="note">{a.note}</p>}
@@ -2782,16 +2797,16 @@ function AssignSheet({ a, onClose, onEdit }) {
       {a.doneAt ? <>
         {a.memberNote && <p className="note">회원 메모: {a.memberNote}</p>}
         <MediaThumbs items={a.photos} />
-        {isMem && <p className="small muted">제출한 과제는 운동 기록에도 들어갔어요.</p>}
+        {isMem && <p className="small muted">제출한 {a.self ? "자율학습은" : "과제는"} 운동 기록에도 들어갔어요.</p>}
       </> : isMem ? <div className="form">
         <div className="field"><span>인증 사진</span><MediaThumbs items={pics} onRemove={(i) => setPics(pics.filter((_, j) => j !== i))} /><MediaPicker memberId={a.memberId} onAdd={(it) => setPics([...pics, it])} label="사진 첨부" /></div>
         <Field label="한 줄 메모 (선택)"><input id="as-memo" value={memo} maxLength={100} onChange={(e) => setMemo(e.target.value)} placeholder="예: 마지막 세트 힘들었어요" /></Field>
         <button className="btn" id="as-submit" disabled={busy || !allDone} onClick={submit}>{busy ? "제출 중…" : allDone ? "완료 · 제출하기" : "운동을 모두 체크하면 제출할 수 있어요"}</button>
         {todayISO() > a.dueOn && <p className="small warn">기한이 지났어요. 지금 제출하면 ‘지연 제출’ 도장이 찍혀요.</p>}
-      </div> : <p className="small muted">회원이 제출하면 알림이 와요.</p>}
-      {!isMem && a.trainerId === srv.user.id && <div className="row wrap sch-acts">
-        {!a.doneAt && <button className="btn ghost small" onClick={onEdit}>고치기</button>}
-        {!ask ? <button className="btn ghost small" onClick={() => setAsk(true)}>삭제</button> : <><span className="small">과제를 지워요.</span><button className="btn danger small" disabled={busy} onClick={del}>삭제</button><button className="btn ghost small" onClick={() => setAsk(false)}>취소</button></>}
+      </div> : <p className="small muted">{a.self ? "회원이 스스로 만든 자율학습이에요. 마치면 알림이 와요." : "회원이 제출하면 알림이 와요."}</p>}
+      {(a.self ? isMem : !isMem && a.trainerId === srv.user.id) && <div className="row wrap sch-acts">
+        {!a.doneAt && <button className="btn ghost small" id="as-edit" onClick={onEdit}>고치기</button>}
+        {!ask ? <button className="btn ghost small" id="as-del" onClick={() => setAsk(true)}>삭제</button> : <><span className="small">{a.self ? "자율학습을 지워요." : "과제를 지워요."}</span><button className="btn danger small" disabled={busy} onClick={del}>삭제</button><button className="btn ghost small" onClick={() => setAsk(false)}>취소</button></>}
       </div>}
     </Modal>
   );
