@@ -4,7 +4,7 @@
 # 비밀 값 (Settings › Secrets and variables › Actions):
 #   GOOGLE_SERVICES_JSON          (선택) Firebase 안드로이드 설정 파일 내용. 없으면 저장소의 mobile/android/app/google-services.json 사용
 #   ANDROID_KEYSTORE_BASE64       업로드 키(keystore)를 base64로
-#   ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+#   ANDROID_KEYSTORE_PASSWORD     업로드 키 비밀번호 (별칭 crackgym-upload는 고정, 키 비밀번호도 같음)
 #   GOOGLE_SERVICE_INFO_PLIST     Firebase iOS 설정 파일 내용
 #   APPLE_TEAM_ID                 애플 개발자 팀 ID (10자리)
 #   ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY   App Store Connect API 키 (.p8 내용)
