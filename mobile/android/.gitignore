@@ -101,6 +101,6 @@ app/src/main/assets/capacitor.plugins.json
 app/src/main/res/xml/config.xml
 
 # 비밀 설정 파일 (GitHub 비밀 값에서 빌드 때 만듦)
-app/google-services.json
+# app/google-services.json (공개 설정값이라 저장소에 둠, 2026-12-03)
 *.keystore
 *.jks

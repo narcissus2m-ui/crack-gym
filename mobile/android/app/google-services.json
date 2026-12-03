@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "209184154901",
+    "project_id": "crack-gym-d3520",
+    "storage_bucket": "crack-gym-d3520.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:209184154901:android:5cc734381559e55200351c",
+        "android_client_info": {
+          "package_name": "com.crackgym.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyByKnrE6g5IfJvuwwU24ZiS66D81Tlz3zk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

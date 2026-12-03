@@ -2,7 +2,7 @@
 # - 비밀 값이 없으면: 빌드가 되는지만 확인 (안드로이드 서명 없는 APK, 아이폰 시뮬레이터용)
 # - 비밀 값이 있으면: 안드로이드 서명된 AAB를 결과물로 저장, 아이폰은 App Store Connect(TestFlight)에 바로 올림
 # 비밀 값 (Settings › Secrets and variables › Actions):
-#   GOOGLE_SERVICES_JSON          Firebase 안드로이드 설정 파일 내용
+#   GOOGLE_SERVICES_JSON          (선택) Firebase 안드로이드 설정 파일 내용. 없으면 저장소의 mobile/android/app/google-services.json 사용
 #   ANDROID_KEYSTORE_BASE64       업로드 키(keystore)를 base64로
 #   ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
 #   GOOGLE_SERVICE_INFO_PLIST     Firebase iOS 설정 파일 내용
