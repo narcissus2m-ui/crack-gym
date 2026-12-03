@@ -48,21 +48,16 @@ jobs:
         if: env.ANDROID_KEYSTORE_PATH != ''
         env:
           SP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KA: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KP: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          # 붙여넣을 때 섞인 앞뒤 공백·줄바꿈을 지운 값을 빌드에 넘긴다(값은 로그에 나오지 않음)
+          # 붙여넣을 때 섞인 앞뒤 공백·줄바꿈을 지운다(값은 로그에 나오지 않음)
           SP="$(printf '%s' "$SP" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-          KA="$(printf '%s' "$KA" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-          KP="$(printf '%s' "$KP" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-          echo "::add-mask::$SP"; echo "::add-mask::$KP"
-          echo "ANDROID_KEYSTORE_PASSWORD 길이 ${#SP}자, ANDROID_KEY_PASSWORD 길이 ${#KP}자 (정상은 둘 다 32자)"
+          echo "::add-mask::$SP"
+          echo "ANDROID_KEYSTORE_PASSWORD 길이 ${#SP}자 (정상은 32자)"
           if ! keytool -list -keystore "$ANDROID_KEYSTORE_PATH" -storepass "$SP" >/dev/null 2>&1; then
             echo "::error::ANDROID_KEYSTORE_PASSWORD가 맞지 않습니다. README.txt의 비밀번호(32자)를 다시 붙여넣어 주세요."; exit 1; fi
-          if ! keytool -list -keystore "$ANDROID_KEYSTORE_PATH" -storepass "$SP" -alias "$KA" >/dev/null 2>&1; then
-            echo "::error::ANDROID_KEY_ALIAS가 맞지 않습니다. crackgym-upload 로 넣어 주세요."; exit 1; fi
-          [ "$KP" = "$SP" ] || echo "::warning::ANDROID_KEY_PASSWORD가 ANDROID_KEYSTORE_PASSWORD와 다릅니다(이 열쇠는 둘이 같아야 해요)."
-          { echo "ANDROID_KEYSTORE_PASSWORD=$SP"; echo "ANDROID_KEY_ALIAS=$KA"; echo "ANDROID_KEY_PASSWORD=$KP"; } >> "$GITHUB_ENV"
+          # 별칭은 비밀이 아니라 고정값을 쓰고, 이 열쇠는 키 비밀번호가 저장소 비밀번호와 같다
+          # (ANDROID_KEY_ALIAS·ANDROID_KEY_PASSWORD 비밀 값은 더 이상 쓰지 않음)
+          { echo "ANDROID_KEYSTORE_PASSWORD=$SP"; echo "ANDROID_KEY_ALIAS=crackgym-upload"; echo "ANDROID_KEY_PASSWORD=$SP"; } >> "$GITHUB_ENV"
       - name: 빌드
         working-directory: mobile/android
         env:
