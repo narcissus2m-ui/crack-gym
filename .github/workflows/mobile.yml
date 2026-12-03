@@ -4,7 +4,7 @@
 # 비밀 값 (Settings › Secrets and variables › Actions):
 #   GOOGLE_SERVICES_JSON          (선택) Firebase 안드로이드 설정 파일 내용. 없으면 저장소의 mobile/android/app/google-services.json 사용
 #   ANDROID_KEYSTORE_BASE64       업로드 키(keystore)를 base64로
-#   ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+#   ANDROID_KEYSTORE_PASSWORD     업로드 키 비밀번호 (별칭 crackgym-upload는 고정, 키 비밀번호도 같음)
 #   GOOGLE_SERVICE_INFO_PLIST     Firebase iOS 설정 파일 내용
 #   APPLE_TEAM_ID                 애플 개발자 팀 ID (10자리)
 #   ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY   App Store Connect API 키 (.p8 내용)
@@ -37,14 +37,31 @@ jobs:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then printf '%s' "$GOOGLE_SERVICES_JSON" > mobile/android/app/google-services.json; fi
-          if [ -n "$KEYSTORE" ]; then printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/upload.keystore"; echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/upload.keystore" >> "$GITHUB_ENV"; fi
+          if [ -n "$KEYSTORE" ]; then
+            # 붙여넣을 때 섞인 공백·줄바꿈·따옴표는 지우고 푼다
+            printf '%s' "$KEYSTORE" | tr -cd 'A-Za-z0-9+/=' | base64 -d > "$RUNNER_TEMP/upload.keystore" \
+              || { echo "::error::ANDROID_KEYSTORE_BASE64 값이 올바른 base64가 아닙니다. ANDROID_KEYSTORE_BASE64.txt 내용 전체를 다시 붙여넣어 주세요."; exit 1; }
+            echo "키 파일 크기: $(wc -c < "$RUNNER_TEMP/upload.keystore") 바이트"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/upload.keystore" >> "$GITHUB_ENV"
+          fi
+      - name: 서명 열쇠 확인
+        if: env.ANDROID_KEYSTORE_PATH != ''
+        env:
+          SP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          # 붙여넣을 때 섞인 앞뒤 공백·줄바꿈을 지운다(값은 로그에 나오지 않음)
+          SP="$(printf '%s' "$SP" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          echo "::add-mask::$SP"
+          echo "ANDROID_KEYSTORE_PASSWORD 길이 ${#SP}자 (정상은 32자)"
+          if ! keytool -list -keystore "$ANDROID_KEYSTORE_PATH" -storepass "$SP" >/dev/null 2>&1; then
+            echo "::error::ANDROID_KEYSTORE_PASSWORD가 맞지 않습니다. README.txt의 비밀번호(32자)를 다시 붙여넣어 주세요."; exit 1; fi
+          # 별칭은 비밀이 아니라 고정값을 쓰고, 이 열쇠는 키 비밀번호가 저장소 비밀번호와 같다
+          # (ANDROID_KEY_ALIAS·ANDROID_KEY_PASSWORD 비밀 값은 더 이상 쓰지 않음)
+          { echo "ANDROID_KEYSTORE_PASSWORD=$SP"; echo "ANDROID_KEY_ALIAS=crackgym-upload"; echo "ANDROID_KEY_PASSWORD=$SP"; } >> "$GITHUB_ENV"
       - name: 빌드
         working-directory: mobile/android
         env:
           APP_VERSION_CODE: ${{ github.run_number }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           if [ -n "$ANDROID_KEYSTORE_PATH" ]; then ./gradlew bundleRelease; else ./gradlew assembleDebug; fi
